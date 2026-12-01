@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use crate::constants::{get_burncloud_dir, ARIA2_BACKUP_URL, ARIA2_MAIN_URL};
+use crate::constants::{ARIA2_BACKUP_URL, ARIA2_MAIN_URL};
 use crate::error::{Aria2Error, Aria2Result};
 
 const ARIA2_SOURCE_URL: &str =
     "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz";
 
 #[derive(Clone, Copy)]
+#[expect(dead_code, reason = "各构建路线只会在对应操作系统目标上被构造")]
 enum BuildRoute {
     WindowsZip,
     Homebrew,
@@ -25,7 +26,6 @@ enum Architecture {
 
 struct Aria2Target {
     build_route: BuildRoute,
-    architecture: Architecture,
     data_dir: PathBuf,
     executable_path: PathBuf,
 }
@@ -87,7 +87,6 @@ fn resolve_aria2_target() -> Aria2Result<Aria2Target> {
 
     Ok(Aria2Target {
         build_route,
-        architecture,
         data_dir,
         executable_path,
     })
@@ -126,57 +125,43 @@ fn linux_build_route() -> Aria2Result<BuildRoute> {
 // Aria2 下载功能
 // ============================================================================
 
-/// 下载 aria2 二进制文件
-// 输入：无。
-// 功能：下载 aria2 压缩包、解压 aria2c.exe 并返回其路径。
-// 错误：客户端创建、文件下载、目录创建或解压失败时返回 DownloadError。
+/// 下载或构建当前平台的 aria2 二进制文件。
+///
+/// 根据当前操作系统选择预编译包或源码构建，并返回可执行文件路径。
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn example() -> burncloud_download_aria2::Aria2Result<()> {
+/// let aria2_path = burncloud_download_aria2::download_aria2().await?;
+/// println!("aria2 可执行文件: {}", aria2_path.display());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Notes
+///
+/// 首次准备可能需要网络访问；macOS 与 Linux 还需要通过系统包管理器安装构建依赖。
 pub async fn download_aria2() -> Aria2Result<PathBuf> {
-    // 创建带超时设置的 HTTP 客户端
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| Aria2Error::DownloadError(e.to_string()))?;
+    let target = resolve_aria2_target()?;
+    prepare_aria2(&target).await
+}
 
-    // 准备本地存储目录和目标文件路径
-    let target_dir = get_burncloud_dir();
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| Aria2Error::DownloadError(format!("创建目录失败: {}", e)))?;
+async fn prepare_aria2(target: &Aria2Target) -> Aria2Result<PathBuf> {
+    std::fs::create_dir_all(&target.data_dir)
+        .map_err(|error| Aria2Error::DownloadError(format!("创建目录失败: {error}")))?;
 
-    let zip_path = target_dir.join("aria2.zip");
-    let exe_path = target_dir.join("aria2c.exe");
-
-    // 如果 exe 已存在，直接返回
-    // 验证解压结果并返回二进制路径
-    if exe_path.exists() {
-        return Ok(exe_path);
+    if target.executable_path.is_file() {
+        return Ok(target.executable_path.clone());
     }
 
-    // 尝试主链接下载
-    match download_file(&client, ARIA2_MAIN_URL, &zip_path).await {
-        Ok(_) => println!("从主链接下载成功"),
-        Err(_) => {
-            println!("主链接下载失败，尝试备用链接...");
-            download_file(&client, ARIA2_BACKUP_URL, &zip_path)
-                .await
-                .map_err(|e| Aria2Error::DownloadError(format!("所有下载链接均失败: {}", e)))?;
-            println!("从备用链接下载成功");
+    match target.build_route {
+        BuildRoute::WindowsZip => download_windows_aria2(target).await,
+        BuildRoute::Homebrew | BuildRoute::Apt | BuildRoute::Dnf => {
+            install_build_dependencies(target).await?;
+            let source_archive = download_aria2_source(target).await?;
+            build_and_install_aria2(target, &source_archive).await
         }
-    }
-
-    // 解压 ZIP 文件
-    extract_aria2(&zip_path, &target_dir)?;
-
-    // Archive cleanup is best-effort after a successful extraction. Explicitly
-    // consume the result so an intentional cleanup failure cannot be confused
-    // with an accidentally ignored must-use value.
-    drop(std::fs::remove_file(&zip_path));
-
-    if exe_path.exists() {
-        Ok(exe_path)
-    } else {
-        Err(Aria2Error::DownloadError(
-            "解压后未找到 aria2c.exe".to_string(),
-        ))
     }
 }
 
