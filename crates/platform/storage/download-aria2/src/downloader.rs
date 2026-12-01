@@ -6,6 +6,9 @@ use reqwest::Client;
 use crate::constants::{get_burncloud_dir, ARIA2_BACKUP_URL, ARIA2_MAIN_URL};
 use crate::error::{Aria2Error, Aria2Result};
 
+const ARIA2_SOURCE_URL: &str =
+    "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz";
+
 #[derive(Clone, Copy)]
 enum BuildRoute {
     WindowsZip,
@@ -306,6 +309,67 @@ async fn execute_package_install(
     }
 
     Ok(())
+}
+
+async fn download_aria2_source(target: &Aria2Target) -> Aria2Result<PathBuf> {
+    let client = create_download_client()?;
+    let source_archive = target.data_dir.join("aria2-1.37.0.tar.xz");
+    download_file(&client, ARIA2_SOURCE_URL, &source_archive).await?;
+    Ok(source_archive)
+}
+
+async fn build_and_install_aria2(
+    target: &Aria2Target,
+    source_archive: &Path,
+) -> Aria2Result<PathBuf> {
+    let unpack_status = tokio::process::Command::new("tar")
+        .arg("-xf")
+        .arg(source_archive)
+        .arg("-C")
+        .arg(&target.data_dir)
+        .status()
+        .await
+        .map_err(|error| Aria2Error::ProcessError(format!("启动源码解包失败: {error}")))?;
+    if !unpack_status.success() {
+        return Err(Aria2Error::ProcessError(format!(
+            "源码解包失败，退出状态: {unpack_status}"
+        )));
+    }
+
+    let source_dir = target.data_dir.join("aria2-1.37.0");
+    let configure_status = tokio::process::Command::new("./configure")
+        .current_dir(&source_dir)
+        .status()
+        .await
+        .map_err(|error| Aria2Error::ProcessError(format!("启动 configure 失败: {error}")))?;
+    if !configure_status.success() {
+        return Err(Aria2Error::ProcessError(format!(
+            "configure 失败，退出状态: {configure_status}"
+        )));
+    }
+
+    let build_status = tokio::process::Command::new("make")
+        .current_dir(&source_dir)
+        .status()
+        .await
+        .map_err(|error| Aria2Error::ProcessError(format!("启动 make 失败: {error}")))?;
+    if !build_status.success() {
+        return Err(Aria2Error::ProcessError(format!(
+            "make 失败，退出状态: {build_status}"
+        )));
+    }
+
+    let built_executable = source_dir.join("src").join("aria2c");
+    std::fs::copy(&built_executable, &target.executable_path).map_err(|error| {
+        Aria2Error::ProcessError(format!("安装 aria2c 到目标路径失败: {error}"))
+    })?;
+    if !target.executable_path.is_file() {
+        return Err(Aria2Error::ProcessError(
+            "安装后未找到 aria2c 成品文件".to_string(),
+        ));
+    }
+
+    Ok(target.executable_path.clone())
 }
 
 // 输入：HTTP 客户端、下载地址和目标文件路径。
