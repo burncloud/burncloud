@@ -769,8 +769,347 @@ fn empty_message_generation_interruption_and_stale_chunks_are_safe() {
         .expect("回复");
     assert_eq!(message.content, "部分内容");
     assert!(!message.streaming);
+    assert_eq!(
+        message.error.as_ref().expect("中断原因").kind,
+        ErrorKind::Cancelled
+    );
+    state.set_draft("中断后的新问题".into());
+    let follow_up = state.begin_generation().expect("中断后可继续提问");
+    assert!(follow_up
+        .request
+        .messages
+        .iter()
+        .all(|history| history.content != "部分内容"));
+    assert!(follow_up
+        .request
+        .messages
+        .iter()
+        .all(|history| history.content != "第一条消息"));
 }
 
+#[test]
+fn failed_generation_turn_is_excluded_but_kept_visible() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+
+    state.set_draft("成功提问".into());
+    let successful = state.begin_generation().expect("首轮请求");
+    assert!(state.generation_event(&successful, GenerationEvent::Content("成功回复".into())));
+    assert!(state.complete_generation(&successful, Ok(None)));
+
+    state.set_draft("失败提问".into());
+    let failed = state.begin_generation().expect("失败请求");
+    assert!(state.generation_event(&failed, GenerationEvent::Content("不完整片段".into())));
+    assert!(state.complete_generation(
+        &failed,
+        Err(ChatError {
+            kind: ErrorKind::ExecutionFailed,
+            operation: Operation::Generate,
+            reason: "模拟数据面失败".into(),
+        })
+    ));
+
+    let failed_assistant = state
+        .active_conversation()
+        .expect("会话")
+        .messages
+        .last()
+        .expect("失败回复保留在界面状态中");
+    assert_eq!(failed_assistant.content, "不完整片段");
+    assert!(failed_assistant.error.is_some());
+
+    state.set_draft("再次提问".into());
+    let follow_up = state.begin_generation().expect("后续请求");
+    let history = &follow_up.request.messages;
+    assert_eq!(
+        history
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MessageRole::User, "成功提问"),
+            (MessageRole::Assistant, "成功回复"),
+            (MessageRole::User, "再次提问"),
+        ]
+    );
+    assert!(state
+        .active_conversation()
+        .expect("会话")
+        .messages
+        .iter()
+        .any(|message| message.role == MessageRole::User && message.content == "失败提问"));
+}
+
+#[test]
+fn empty_failed_generation_turn_is_excluded_but_remains_visible() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+
+    state.set_draft("无响应的失败问题".into());
+    let failed = state.begin_generation().expect("失败请求");
+    assert!(state.complete_generation(
+        &failed,
+        Err(ChatError {
+            kind: ErrorKind::ExecutionFailed,
+            operation: Operation::Generate,
+            reason: "模拟 503".into(),
+        })
+    ));
+
+    let conversation = state.active_conversation().expect("会话");
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.messages[1].content, "");
+    assert!(conversation.messages[1].error.is_some());
+
+    state.set_draft("失败后的新问题".into());
+    let follow_up = state.begin_generation().expect("后续请求");
+    assert_eq!(
+        follow_up
+            .request
+            .messages
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(MessageRole::User, "失败后的新问题")]
+    );
+    assert!(state
+        .active_conversation()
+        .expect("会话")
+        .messages
+        .iter()
+        .any(|message| message.content == "无响应的失败问题"));
+}
+
+#[test]
+fn retry_reuses_failed_turn_without_duplicating_or_reusing_partial_output() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+
+    state.set_draft("成功提问".into());
+    let successful = state.begin_generation().expect("首轮请求");
+    assert!(state.generation_event(&successful, GenerationEvent::Content("成功回复".into())));
+    assert!(state.complete_generation(&successful, Ok(None)));
+
+    state.set_draft("待重试问题".into());
+    let failed = state.begin_generation().expect("失败请求");
+    assert!(state.generation_event(&failed, GenerationEvent::Content("不应复用的片段".into())));
+    assert!(state.complete_generation(
+        &failed,
+        Err(ChatError {
+            kind: ErrorKind::ExecutionFailed,
+            operation: Operation::Generate,
+            reason: "模拟数据面失败".into(),
+        })
+    ));
+
+    let conversation_id = state.active_conversation().expect("会话").id.clone();
+    let assistant_index = state.active_conversation().expect("会话").messages.len() - 1;
+    let visible_count = state.active_conversation().expect("会话").messages.len();
+    assert!(state.can_retry_generation(&conversation_id, assistant_index));
+    let retry = state
+        .retry_generation(&conversation_id, assistant_index)
+        .expect("可重试最近失败轮次");
+    assert_eq!(
+        state.active_conversation().expect("会话").messages.len(),
+        visible_count
+    );
+    assert_eq!(
+        retry
+            .request
+            .messages
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MessageRole::User, "成功提问"),
+            (MessageRole::Assistant, "成功回复"),
+            (MessageRole::User, "待重试问题"),
+        ]
+    );
+    assert!(state.generation_event(&retry, GenerationEvent::Content("重试成功".into())));
+    assert!(state.complete_generation(&retry, Ok(None)));
+    let assistant = &state.active_conversation().expect("会话").messages[assistant_index];
+    assert_eq!(assistant.content, "重试成功");
+    assert!(assistant.error.is_none());
+
+    state.set_draft("下一问".into());
+    let follow_up = state.begin_generation().expect("重试成功后可继续对话");
+    assert_eq!(
+        follow_up
+            .request
+            .messages
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MessageRole::User, "成功提问"),
+            (MessageRole::Assistant, "成功回复"),
+            (MessageRole::User, "待重试问题"),
+            (MessageRole::Assistant, "重试成功"),
+            (MessageRole::User, "下一问"),
+        ]
+    );
+}
+
+#[test]
+fn incomplete_generation_continues_from_preserved_partial_text_without_polluting_history() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("长回复问题".into());
+    let plan = state.begin_generation().expect("开始生成");
+    assert!(state.generation_event(&plan, GenerationEvent::Content("已经生成的部分".into())));
+    assert!(state.complete_generation(
+        &plan,
+        Err(ChatError {
+            kind: ErrorKind::Incomplete,
+            operation: Operation::Generate,
+            reason: "回复未完成，请手动继续".into(),
+        })
+    ));
+
+    let conversation_id = state.active_conversation().expect("会话").id.clone();
+    let assistant_index = state.active_conversation().expect("会话").messages.len() - 1;
+    let continued = state
+        .retry_generation(&conversation_id, assistant_index)
+        .expect("未完成回复应支持继续");
+    assert_eq!(
+        continued
+            .request
+            .messages
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MessageRole::User, "长回复问题"),
+            (MessageRole::Assistant, "已经生成的部分"),
+            (
+                MessageRole::User,
+                "请从上一条回复结束处继续，不要重复已经完成的内容。"
+            ),
+        ]
+    );
+    let assistant = &state.active_conversation().expect("会话").messages[assistant_index];
+    assert_eq!(assistant.content, "已经生成的部分");
+    assert!(assistant.streaming);
+    assert!(assistant.error.is_none());
+
+    assert!(state.generation_event(&continued, GenerationEvent::Content("后来补完".into())));
+    assert!(state.complete_generation(&continued, Ok(None)));
+    assert_eq!(
+        state.active_conversation().expect("会话").messages[assistant_index].content,
+        "已经生成的部分后来补完"
+    );
+
+    state.set_draft("下一问".into());
+    let follow_up = state.begin_generation().expect("完整回复应进入后续上下文");
+    assert_eq!(
+        follow_up
+            .request
+            .messages
+            .iter()
+            .map(|message| (message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MessageRole::User, "长回复问题"),
+            (MessageRole::Assistant, "已经生成的部分后来补完"),
+            (MessageRole::User, "下一问"),
+        ]
+    );
+}
+
+#[test]
+fn context_budget_failure_restores_question_and_removes_unstarted_turn() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("这条问题暂时无法放入模型上下文".into());
+    let plan = state.begin_generation().expect("开始生成");
+    assert!(state.complete_generation(
+        &plan,
+        Err(ChatError {
+            kind: ErrorKind::ContextBudget,
+            operation: Operation::Generate,
+            reason: "当前问题超过模型上下文窗口".into(),
+        })
+    ));
+
+    assert_eq!(state.draft(), "这条问题暂时无法放入模型上下文");
+    assert!(state
+        .active_conversation()
+        .expect("会话")
+        .messages
+        .is_empty());
+    assert!(!state.is_generating());
+    assert_eq!(
+        state.generation_notice(),
+        Some("当前问题超过模型上下文窗口")
+    );
+}
+
+#[test]
+fn context_budget_failure_during_manual_continue_preserves_partial_reply() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("生成一段长回复".into());
+    let initial = state.begin_generation().expect("开始生成");
+    assert!(state.generation_event(&initial, GenerationEvent::Content("已有的部分回复".into())));
+    assert!(state.complete_generation(
+        &initial,
+        Err(ChatError {
+            kind: ErrorKind::Incomplete,
+            operation: Operation::Generate,
+            reason: "回复尚未完成".into(),
+        })
+    ));
+
+    let conversation_id = state.active_conversation().expect("会话").id.clone();
+    let assistant_index = state.active_conversation().expect("会话").messages.len() - 1;
+    let continued = state
+        .retry_generation(&conversation_id, assistant_index)
+        .expect("继续不完整回复");
+    assert!(continued.request.continue_incomplete);
+    assert!(state.complete_generation(
+        &continued,
+        Err(ChatError {
+            kind: ErrorKind::ContextBudget,
+            operation: Operation::Generate,
+            reason: "继续回复超过模型上下文".into(),
+        })
+    ));
+
+    let assistant = &state.active_conversation().expect("会话").messages[assistant_index];
+    assert_eq!(assistant.content, "已有的部分回复");
+    assert_eq!(
+        assistant.error.as_ref().map(|error| error.kind),
+        Some(ErrorKind::ContextBudget)
+    );
+    assert!(!assistant.streaming);
+    assert_eq!(state.generation_notice(), Some("继续回复超过模型上下文"));
+    assert!(state.draft().is_empty());
+    let retry = state
+        .retry_generation(&conversation_id, assistant_index)
+        .expect("保留的未完成回复仍可手动继续");
+    assert!(retry.request.continue_incomplete);
+    assert!(retry
+        .request
+        .messages
+        .iter()
+        .any(|message| message.content == "已有的部分回复"));
+}
+
+#[test]
+fn scheduler_wait_status_is_visible_and_cancellation_clears_it() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("排队问题".into());
+    let plan = state.begin_generation().expect("开始生成");
+    assert!(state.generation_event(
+        &plan,
+        GenerationEvent::Status("模型繁忙，2 秒后自动重试…".into())
+    ));
+    assert_eq!(state.generation_status(), Some("模型繁忙，2 秒后自动重试…"));
+    state.interrupt_generation();
+    assert_eq!(state.generation_status(), None);
+}
 #[test]
 fn sidebar_reasoning_and_menus_still_work() {
     let mut state = chat();
@@ -1063,10 +1402,12 @@ fn catalog_artifact() -> (ChatState, u64, PreparedModel) {
 
 #[test]
 fn deployment_route_status_updates_only_the_current_ready_run() {
-    let (mut state, run_id, ready) = catalog_artifact();
-    assert!(state.begin_catalog_deployment(run_id, &ready));
+    let (mut state, run_id, artifact) = catalog_artifact();
+    assert!(state.begin_catalog_deployment(run_id, &artifact));
+    let mut deployed = artifact;
+    deployed.route_model_id = Some("route-model-from-deployment".into());
     assert!(state
-        .finish_catalog_deployment(run_id, ready, Ok(()))
+        .finish_catalog_deployment(run_id, deployed, Ok(()))
         .is_none());
 
     state.set_deployment_route_status(run_id, "routable".into());
@@ -1125,14 +1466,44 @@ fn catalog_deployment_claim_is_unique_and_requires_matching_credentials() {
         state.preparation().expect("卡片").stage,
         PreparationStage::Deploying
     );
+    let mut deployed = ready.clone();
+    deployed.route_model_id = Some("route-model-from-deployment".into());
     assert!(state
-        .finish_catalog_deployment(id, ready.clone(), Ok(()))
+        .finish_catalog_deployment(id, deployed, Ok(()))
         .is_none());
     assert_eq!(
         state.preparation().expect("卡片").stage,
         PreparationStage::Ready
     );
     assert!(state.is_model_ready(ready.model.id()));
+    state.set_draft("你好".into());
+    let request = state.begin_generation().expect("已部署模型可生成");
+    assert_eq!(
+        request.request.prepared.route_model_id.as_deref(),
+        Some("route-model-from-deployment")
+    );
+}
+
+#[test]
+fn catalog_deployment_without_route_model_id_is_not_marked_ready() {
+    for route_model_id in [None, Some("  ".to_string())] {
+        let (mut state, id, artifact) = catalog_artifact();
+        let model_id = artifact.model.id().to_owned();
+        assert!(state.begin_catalog_deployment(id, &artifact));
+
+        let mut deployed = artifact;
+        deployed.route_model_id = route_model_id;
+        assert!(state
+            .finish_catalog_deployment(id, deployed, Ok(()))
+            .is_none());
+        let preparation = state.preparation().expect("准备卡片");
+        assert_eq!(preparation.stage, PreparationStage::Failed);
+        assert!(preparation
+            .error
+            .as_ref()
+            .is_some_and(|error| error.reason.contains("路由模型标识")));
+        assert!(!state.is_model_ready(&model_id));
+    }
 }
 
 #[test]

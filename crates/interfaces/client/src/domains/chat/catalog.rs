@@ -15,6 +15,7 @@ const PRESET_CATALOG_COUNT: usize = 388;
 pub(super) struct CatalogClient {
     client: Client,
     download_client: Client,
+    inference_client: Client,
     base: Url,
 }
 
@@ -190,6 +191,23 @@ struct DownloadTaskData {
 #[derive(Debug, Serialize)]
 struct DeployRequest<'a> {
     model_path: &'a str,
+}
+
+#[derive(Serialize)]
+struct ContextBudgetRequest<'a, T> {
+    messages: &'a [T],
+}
+
+#[derive(Deserialize)]
+struct ContextBudgetResponse {
+    n_ctx: u64,
+    input_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ContextBudget {
+    pub(super) n_ctx: usize,
+    pub(super) input_tokens: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -405,8 +423,8 @@ pub(super) struct UnavailableReason {
 }
 
 impl CatalogClient {
-    pub(super) fn http_client(&self) -> &Client {
-        &self.client
+    pub(super) fn inference_http_client(&self) -> &Client {
+        &self.inference_client
     }
 
     pub(super) fn router_url(&self) -> Result<Url, ChatError> {
@@ -416,6 +434,53 @@ impl CatalogClient {
                 Operation::Generate,
                 format!("主服务地址无效：{error}"),
             )
+        })
+    }
+
+    pub(super) async fn context_budget<T: Serialize>(
+        &self,
+        model_id: &str,
+        messages: &[T],
+    ) -> Result<ContextBudget, ChatError> {
+        if model_id.trim().is_empty() || messages.is_empty() {
+            return Err(context_budget_error());
+        }
+        let mut url = self
+            .base
+            .join("/console/api/node/deployments/")
+            .map_err(|_| context_budget_error())?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| context_budget_error())?;
+            segments
+                .pop_if_empty()
+                .push(model_id)
+                .push("context-budget");
+        }
+        let response = self
+            .client
+            .post(url)
+            .json(&ContextBudgetRequest { messages })
+            .send()
+            .await
+            .map_err(|_| context_budget_error())?;
+        if !response.status().is_success() {
+            return Err(context_budget_error());
+        }
+        let response = response
+            .json::<ContextBudgetResponse>()
+            .await
+            .map_err(|_| context_budget_error())?;
+        let n_ctx = usize::try_from(response.n_ctx).map_err(|_| context_budget_error())?;
+        let input_tokens =
+            usize::try_from(response.input_tokens).map_err(|_| context_budget_error())?;
+        if n_ctx == 0 || input_tokens == 0 {
+            return Err(context_budget_error());
+        }
+        Ok(ContextBudget {
+            n_ctx,
+            input_tokens,
         })
     }
 
@@ -514,9 +579,18 @@ impl CatalogClient {
             .map_err(|error| {
                 transport(error, Operation::Initialize(PreparationStage::Downloading))
             })?;
+        // 推理流只依赖连接和逐段空闲超时；不能继承目录请求的总时限。
+        #[cfg(not(target_arch = "wasm32"))]
+        let inference_builder = Client::builder().connect_timeout(Duration::from_secs(10));
+        #[cfg(target_arch = "wasm32")]
+        let inference_builder = Client::builder();
+        let inference_client = inference_builder
+            .build()
+            .map_err(|error| transport(error, Operation::Generate))?;
         Ok(Self {
             client,
             download_client,
+            inference_client,
             base: base.clone(),
         })
     }
@@ -2214,6 +2288,15 @@ fn failure(kind: ErrorKind, operation: Operation, reason: String) -> ChatError {
         reason,
     }
 }
+
+fn context_budget_error() -> ChatError {
+    failure(
+        ErrorKind::ContextBudget,
+        Operation::Generate,
+        "无法读取模型上下文窗口或计算当前消息 token 数；草稿已保留，请稍后重试。".into(),
+    )
+}
+
 fn transport(error: reqwest::Error, operation: Operation) -> ChatError {
     let kind = if error.is_timeout() {
         ErrorKind::Timeout

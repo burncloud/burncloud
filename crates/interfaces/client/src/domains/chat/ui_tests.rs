@@ -370,6 +370,15 @@ async fn generation_error_is_shown_in_the_existing_assistant_message() {
     assert!(ui.probe.text.contains("接口分段一接口分段二"));
     assert!(!ui.probe.text.contains("tok/s"));
     assert_eq!(backend.requests.borrow().len(), 1);
+    ui.probe.find("aria-label", "重试失败的本轮对话", "click");
+    ui.click("chat-message-retry");
+    assert_eq!(backend.requests.borrow().len(), 2);
+    assert_eq!(backend.requests.borrow()[1].messages.len(), 1);
+    assert_eq!(
+        backend.requests.borrow()[1].messages[0].content,
+        "真实用户问题"
+    );
+    assert!(ui.probe.text.contains("受控后端失败"));
     ui.probe.find("class", "chat-message-copy", "click");
 }
 
@@ -805,6 +814,7 @@ async fn switching_queries_status_and_closing_picker_cancel_http_requests() {
 #[derive(Default)]
 struct DeploymentBackend {
     calls: Rc<RefCell<Vec<String>>>,
+    generated_route_model_ids: Rc<RefCell<Vec<Option<String>>>>,
     mismatch: bool,
     hold: bool,
     dropped: Rc<Cell<bool>>,
@@ -880,16 +890,31 @@ impl ChatBackend for DeploymentBackend {
             Ok(())
         })
     }
+    fn deploy_catalog_model(
+        &self,
+        _: InitializationRequest,
+        mut prepared: PreparedModel,
+    ) -> BackendFuture<PreparedModel> {
+        let deployment = self.deploy_model(prepared.local_path.clone());
+        Box::pin(async move {
+            deployment.await?;
+            prepared.route_model_id = Some("route-model-from-deployment".into());
+            Ok(prepared)
+        })
+    }
     fn cancel_download_task(&self, id: String) -> BackendFuture<()> {
         self.calls.borrow_mut().push(format!("cancel:{id}"));
         Box::pin(async { Ok(()) })
     }
     fn generate(
         &self,
-        _: GenerationRequest,
+        request: GenerationRequest,
         _: Callback<GenerationEvent>,
     ) -> BackendFuture<Option<InferenceMetrics>> {
         self.calls.borrow_mut().push("generate".into());
+        self.generated_route_model_ids
+            .borrow_mut()
+            .push(request.prepared.route_model_id);
         Box::pin(async { Ok(None) })
     }
 }
@@ -947,6 +972,14 @@ async fn catalog_ui_deployment_success_marks_ready() {
     assert_eq!(
         *backend.calls.borrow(),
         vec!["initialize", "deploy:path.gguf"]
+    );
+
+    ui.send();
+    ui.wait_for(|_| backend.calls.borrow().iter().any(|call| call == "generate"))
+        .await;
+    assert_eq!(
+        *backend.generated_route_model_ids.borrow(),
+        vec![Some("route-model-from-deployment".into())]
     );
 }
 

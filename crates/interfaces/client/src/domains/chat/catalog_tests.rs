@@ -86,6 +86,50 @@ async fn json_server(values: Vec<impl serde::Serialize>) -> Server {
     )
     .await
 }
+
+#[tokio::test]
+#[allow(
+    clippy::disallowed_types,
+    reason = "测试需要在 HTTP JSON 协议边界验证 UTF-8 字节"
+)]
+async fn context_budget_sends_utf8_messages_and_reads_runtime_token_counts() {
+    let service = json_server(vec![json!({"n_ctx":8192,"input_tokens":17})]).await;
+    let messages = [json!({"role":"user","content":"你好🙂"})];
+
+    let budget = service
+        .client
+        .context_budget("deployed-model", &messages)
+        .await
+        .expect("上下文预算");
+
+    assert_eq!(budget.n_ctx, 8192);
+    assert_eq!(budget.input_tokens, 17);
+    let requests = service.requests.lock().expect("请求记录");
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("POST /console/api/node/deployments/deployed-model/context-budget")
+    );
+    let body = requests[0].split_once("\r\n\r\n").expect("请求体").1;
+    let payload: serde_json::Value = serde_json::from_str(body).expect("合法 UTF-8 JSON");
+    assert_eq!(payload["messages"][0]["content"], "你好🙂");
+}
+
+#[tokio::test]
+async fn context_budget_rejects_zero_and_malformed_counts() {
+    for response in [
+        json!({"n_ctx":0,"input_tokens":1}),
+        json!({"n_ctx":8192,"input_tokens":0}),
+        json!({"n_ctx":"invalid","input_tokens":1}),
+    ] {
+        let service = json_server(vec![response]).await;
+        assert!(service
+            .client
+            .context_budget("deployed-model", &[json!({"role":"user","content":"你好"})])
+            .await
+            .is_err());
+    }
+}
+
 fn version() -> CatalogVersion {
     CatalogVersion {
         verified_variants: Vec::new(),

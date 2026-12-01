@@ -176,6 +176,7 @@ impl ModelRouter {
                 match plan.pick(
                     remaining.iter().map(|ch| ch.id),
                     inputs.state_tracker,
+                    None,
                     |_| true,
                 ) {
                     Ok(id) => {

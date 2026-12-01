@@ -98,6 +98,159 @@ async fn lifecycle_duplicate_identity_old_permit_and_replacement() {
 }
 
 #[tokio::test]
+async fn admission_rejection_reports_identity_and_lifecycle_conditions() {
+    let (_file, db) = database().await;
+    let state = LocalAttachmentState::for_database(&db);
+    state.configure(1).unwrap();
+    let target = attachment("diagnostics");
+    let id = EvidenceAttacher::new(db.clone())
+        .attach(target.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        state.lifecycle_rejection(id.0 + 100, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::AttachmentMissing)
+    );
+    assert_eq!(
+        state.lifecycle_rejection(id.0, "different-model", &target.base_url),
+        Some(LocalAdmissionRejection::IdentityMismatch)
+    );
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, "http://127.0.0.1:1"),
+        Some(LocalAdmissionRejection::IdentityMismatch)
+    );
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        None
+    );
+
+    let key = AttachmentTarget {
+        model: target.model.clone(),
+        base_url: target.base_url.clone(),
+    };
+    {
+        let mut index = state.index.lock().unwrap();
+        index.targets.get_mut(&key).unwrap().unresolved = true;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::Unresolved)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        let slot = index.targets.get_mut(&key).unwrap();
+        slot.unresolved = false;
+        slot.lifecycle = Lifecycle::Quarantined;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::LifecycleBlocked)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        let slot = index.targets.get_mut(&key).unwrap();
+        slot.lifecycle = Lifecycle::Attached;
+        slot.probe_healthy = false;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::ProbeUnhealthy)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        let slot = index.targets.get_mut(&key).unwrap();
+        slot.probe_healthy = true;
+        slot.heartbeat = None;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::HeartbeatStale)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        let slot = index.targets.get_mut(&key).unwrap();
+        slot.heartbeat = Some(Instant::now());
+        slot.generation = 7;
+        slot.capacity = Some(LocalRouteCapacity {
+            total_slots: 1,
+            free_slots: 0,
+            observed_at_unix_ms: 1,
+        });
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::CapacityUnavailable)
+    );
+    db.get_connection().unwrap().pool().close().await;
+}
+
+#[tokio::test]
+async fn admission_rejection_reports_manager_and_concurrency_conditions() {
+    let (_file, db) = database().await;
+    let state = LocalAttachmentState::for_database(&db);
+    state.configure(1).unwrap();
+    let target = attachment("diagnostics");
+    let id = EvidenceAttacher::new(db.clone())
+        .attach(target.clone())
+        .await
+        .unwrap();
+    let key = AttachmentTarget {
+        model: target.model.clone(),
+        base_url: target.base_url.clone(),
+    };
+
+    {
+        let mut index = state.index.lock().unwrap();
+        let slot = index.targets.get_mut(&key).unwrap();
+        slot.epoch = 1;
+        index.epoch = 2;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::ManagerEpochMismatch)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        index.epoch = 1;
+        index.manager_active = false;
+    }
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::ManagerInactive)
+    );
+    {
+        let mut index = state.index.lock().unwrap();
+        index.epoch = 0;
+        index.manager_active = false;
+        index.targets.get_mut(&key).unwrap().epoch = 0;
+    }
+    let permit = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::ConcurrencyLimit)
+    );
+    drop(permit);
+    let permit = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    assert!(permit.feedback(true));
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::Faulted)
+    );
+    drop(permit);
+    EvidenceAttacher::new(db.clone()).detach(id).await.unwrap();
+    assert_eq!(
+        state.lifecycle_rejection(id.0, &target.model, &target.base_url),
+        Some(LocalAdmissionRejection::AttachmentMissing)
+    );
+    db.get_connection().unwrap().pool().close().await;
+}
+
+#[tokio::test]
 async fn concurrent_same_target_creates_once_and_normalizes_default_port() {
     let (_file, db) = database().await;
     let first = EvidenceAttacher::new(db.clone());

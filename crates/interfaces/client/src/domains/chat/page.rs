@@ -3,8 +3,8 @@
 use super::{
     backend::{ChatBackend, HttpBackend},
     model::{
-        gib, resource_label, ChatMessage, ChatModel, HardwareEvent, MessageRole, Preparation,
-        PreparationStage,
+        gib, resource_label, ChatMessage, ChatModel, ErrorKind, HardwareEvent, MessageRole,
+        Preparation, PreparationStage,
     },
     selector::CatalogPicker,
     state::{ChatAction, ChatState, GenerationPlan, ReasoningEffort},
@@ -30,6 +30,15 @@ struct ChatScope(ScopeId);
 
 const LIVEVIEW_ENTER_PREVENT_DEFAULT: &str =
     "if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); }";
+
+fn start_chat_window_drag(event: Event<MouseData>) {
+    if event.data().trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
+        crate::platform::desktop::drag_window();
+    }
+}
+fn stop_chat_window_drag(event: Event<MouseData>) {
+    event.stop_propagation();
+}
 
 /// 渲染带模型搜索和初始化卡片的 Chat 工作台。
 ///
@@ -125,14 +134,15 @@ pub fn ChatHome() -> Element {
                 }
             }
             aside { class: sidebar_class,
-                div { class: "chat-sidebar-header",
-                    a { class: "chat-brand", href: "/home", aria_label: "BurnCloud Chat 首页",
+                div { class: "chat-sidebar-header desktop-drag-region", onmousedown: start_chat_window_drag,
+                    a { class: "chat-brand desktop-no-drag", onmousedown: stop_chat_window_drag, href: "/home", aria_label: "BurnCloud Chat 首页",
                         span { class: "chat-brand-logo", Logo { size: 20 } }
                         strong { "BurnCloud" }
                     }
                     if !snapshot.sidebar_collapsed() {
                         button {
-                            class: "chat-icon-button",
+                            class: "chat-icon-button desktop-no-drag",
+                            onmousedown: stop_chat_window_drag,
                             r#type: "button",
                             aria_label: "折叠侧边栏",
                             aria_pressed: "false",
@@ -544,6 +554,15 @@ fn ChatMessageView(
     let content = message.content.clone();
     let thinking_conversation_id = conversation_id.clone();
     let copy_conversation_id = conversation_id.clone();
+    let retry_conversation_id = conversation_id.clone();
+    let retryable = message.error.is_some()
+        && state
+            .read()
+            .can_retry_generation(&conversation_id, message_index);
+    let continue_incomplete = message.error.as_ref().is_some_and(|error| {
+        error.kind == ErrorKind::Incomplete
+            || (error.kind == ErrorKind::ContextBudget && !message.content.is_empty())
+    });
     let message_class = if is_user {
         "chat-message user"
     } else {
@@ -595,6 +614,21 @@ fn ChatMessageView(
                     }
                     if !message.streaming {
                         div { class: "chat-metrics-row",
+                                if retryable {
+                                    button {
+                                        class: "chat-message-retry",
+                                        r#type: "button",
+                                        aria_label: "重试失败的本轮对话",
+                                        onclick: move |_| {
+                                            if let Some(plan) = state.with_mut(|value| {
+                                                value.retry_generation(&retry_conversation_id, message_index)
+                                            }) {
+                                                spawn_stream(state, plan);
+                                            }
+                                        },
+                                        if continue_incomplete { "继续回复" } else { "重试本轮" }
+                                    }
+                                }
                                 if let Some(metrics) = message.metrics { InferenceMetricsView { metrics } }
                                 button {
                                     class: "chat-message-copy",
@@ -665,6 +699,12 @@ fn ChatComposer(
         div { class: "chat-composer-area",
             div { class: "chat-composer-inner",
                 if snapshot.status_loading() { p { role: "status", "正在查询模型状态…" } }
+                if let Some(status) = snapshot.generation_status() {
+                    p { class: "chat-generation-status", role: "status", aria_live: "polite", "{status}" }
+                }
+                if let Some(notice) = snapshot.generation_notice() {
+                    p { class: "chat-generation-notice", role: "alert", aria_live: "polite", "{notice}" }
+                }
                 if let Some(error) = snapshot.status_error() {
                     p { role: "alert", "{error}" }
                     button { r#type: "button", aria_label: "重试状态查询", onclick: move |_| { let id = state.read().selected_model_id().map(str::to_string); if let Some(id) = id { select_model(state, id); } }, "重试状态查询" }
@@ -701,8 +741,8 @@ fn ChatComposer(
                             button {
                                 class: "chat-send-button chat-stop-button",
                                 r#type: "button",
-                                aria_label: "停止生成",
-                                title: "停止生成",
+                                aria_label: "取消等待或停止生成",
+                                title: "取消等待或停止生成",
                                 onclick: move |_| stop_generation(state),
                                 Icon { name: IconName::Stop, size: 14 }
                             }
@@ -855,12 +895,13 @@ fn spawn_preparation(mut state: Signal<ChatState>, run_id: u64) {
                             let result = backend
                                 .deploy_catalog_model(request.clone(), prepared.clone())
                                 .await;
-                            state.with_mut(|value| {
-                                value.finish_catalog_deployment(
-                                    run_id,
-                                    prepared,
-                                    result.map(|_| ()),
-                                )
+                            state.with_mut(|value| match result {
+                                Ok(deployed) => {
+                                    value.finish_catalog_deployment(run_id, deployed, Ok(()))
+                                }
+                                Err(error) => {
+                                    value.finish_catalog_deployment(run_id, prepared, Err(error))
+                                }
                             })
                         } else {
                             None

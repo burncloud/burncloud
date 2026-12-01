@@ -1892,6 +1892,7 @@ async fn proxy_handler(
         headers,
         body_bytes,
         &path,
+        &request_id,
         &user_id,
         &user_group,
         order_type_str.as_deref(),
@@ -2242,6 +2243,7 @@ async fn proxy_logic(
     _headers: HeaderMap,
     body_bytes: axum::body::Bytes,
     path: &str,
+    request_id: &str,
     user_id: &str,
     user_group: &str,
     order_type_str: Option<&str>,
@@ -2667,6 +2669,7 @@ async fn proxy_logic(
             match plan.pick(
                 candidates.iter().filter_map(|u| u.id.parse().ok()),
                 &state.channel_state_tracker,
+                Some(request_id),
                 |id| state.circuit_breaker.is_available(&id.to_string()),
             ) {
                 Ok(id) => candidates

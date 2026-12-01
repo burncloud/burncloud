@@ -316,6 +316,7 @@ pub(super) enum ErrorKind {
     InvalidParameter,
     NotFound,
     NotConnected,
+    AuthenticationFailed,
     InsufficientResources,
     VerificationFailed,
     #[allow(
@@ -328,6 +329,8 @@ pub(super) enum ErrorKind {
         reason = "接口契约要求保留执行错误，故障只由独立测试替身注入"
     )]
     ExecutionFailed,
+    Incomplete,
+    ContextBudget,
     InvalidResult,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,11 +363,15 @@ pub(super) struct GenerationRequest {
     pub(super) prepared: PreparedModel,
     pub(super) messages: Vec<HistoryMessage>,
     pub(super) reasoning_effort: ReasoningEffort,
+    pub(super) continue_incomplete: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum GenerationEvent {
     Content(String),
     Thinking(String),
+    Status(String),
+    Notice(String),
+    ReplaceContent(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

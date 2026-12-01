@@ -20,6 +20,7 @@ use axum::{
 };
 
 // 引入 serde 的序列化/反序列化 trait
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 // 引入 PathBuf，用于文件系统路径操作
@@ -54,6 +55,50 @@ struct StopDeploymentResponse {
     stopped: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct ContextMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContextBudgetRequest {
+    messages: Vec<ContextMessage>,
+}
+
+#[derive(Debug, Serialize)]
+struct ContextBudgetResponse {
+    n_ctx: u64,
+    input_tokens: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeSlot {
+    n_ctx: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplyTemplateRequest<'a> {
+    messages: &'a [ContextMessage],
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyTemplateResponse {
+    prompt: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TokenizeRequest<'a> {
+    content: &'a str,
+    add_special: bool,
+    parse_special: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenizeResponse {
+    tokens: Vec<i64>,
+}
+
 // 定义路由构造函数，返回一个绑定到 AppState 的 Router
 // pub(crate)：仅在当前 crate 内可见
 pub(crate) fn routes() -> Router<AppState> {
@@ -67,11 +112,144 @@ pub(crate) fn routes() -> Router<AppState> {
             "/console/api/node/deployments/{model_id}",
             get(get_deployment),
         )
+        .route(
+            "/console/api/node/deployments/{model_id}/context-budget",
+            post(get_context_budget),
+        )
         // 注册 POST /console/api/node/deployments/{model_id}/stop 路由
         .route(
             "/console/api/node/deployments/{model_id}/stop",
             post(stop_deployment),
         )
+}
+
+async fn get_context_budget(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    Json(request): Json<ContextBudgetRequest>,
+) -> Response {
+    let total_bytes = request
+        .messages
+        .iter()
+        .map(|message| message.content.len())
+        .sum::<usize>();
+    if model_id.trim().is_empty()
+        || request.messages.is_empty()
+        || request.messages.len() > 4096
+        || total_bytes > 8 * 1024 * 1024
+        || request.messages.iter().any(|message| {
+            !matches!(message.role.as_str(), "user" | "assistant")
+                || message.content.trim().is_empty()
+        })
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "messages must contain non-empty user or assistant entries",
+        );
+    }
+
+    let Some(snapshot) = state.node_deployment.status(&model_id).await else {
+        return api_error(StatusCode::NOT_FOUND, "deployment was not found");
+    };
+    if snapshot.status != "ready" {
+        return api_error(StatusCode::CONFLICT, "deployment is not ready");
+    }
+    let Some(endpoint) = snapshot.endpoint.as_deref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime endpoint is unavailable",
+        );
+    };
+    match query_runtime_context_budget(endpoint, &request.messages).await {
+        Ok(budget) => Json(budget).into_response(),
+        Err(error) => {
+            tracing::warn!(model_id = %model_id, %error, "模型上下文预算查询失败");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime context budget is unavailable",
+            )
+        }
+    }
+}
+
+async fn query_runtime_context_budget(
+    endpoint: &str,
+    messages: &[ContextMessage],
+) -> Result<ContextBudgetResponse, String> {
+    let endpoint = Url::parse(endpoint).map_err(|_| "运行时地址无效".to_string())?;
+    if endpoint.scheme() != "http"
+        || !matches!(
+            endpoint.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+    {
+        return Err("运行时地址不是可信的本机 HTTP 地址".into());
+    }
+    let root = endpoint.as_str().trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| "运行时 HTTP 客户端创建失败".to_string())?;
+    let slots = client
+        .get(format!("{root}/slots"))
+        .send()
+        .await
+        .map_err(|_| "读取运行时槽位失败".to_string())?
+        .error_for_status()
+        .map_err(|_| "读取运行时槽位失败".to_string())?
+        .json::<Vec<RuntimeSlot>>()
+        .await
+        .map_err(|_| "运行时槽位响应无效".to_string())?;
+    if slots.is_empty() || slots.iter().any(|slot| slot.n_ctx == 0) {
+        return Err("运行时上下文窗口无效".into());
+    }
+    let n_ctx = slots
+        .iter()
+        .map(|slot| slot.n_ctx)
+        .min()
+        .ok_or_else(|| "运行时没有可用槽位".to_string())?;
+
+    let template = client
+        .post(format!("{root}/apply-template"))
+        .json(&ApplyTemplateRequest { messages })
+        .send()
+        .await
+        .map_err(|_| "运行时模板应用失败".to_string())?
+        .error_for_status()
+        .map_err(|_| "运行时模板应用失败".to_string())?
+        .json::<ApplyTemplateResponse>()
+        .await
+        .map_err(|_| "运行时模板响应无效".to_string())?;
+
+    let tokenized = client
+        .post(format!("{root}/tokenize"))
+        .json(&TokenizeRequest {
+            content: &template.prompt,
+            add_special: false,
+            parse_special: true,
+        })
+        .send()
+        .await
+        .map_err(|_| "运行时 token 计算失败".to_string())?
+        .error_for_status()
+        .map_err(|_| "运行时 token 计算失败".to_string())?
+        .json::<TokenizeResponse>()
+        .await
+        .map_err(|_| "运行时 token 响应无效".to_string())?;
+    let input_tokens =
+        u64::try_from(tokenized.tokens.len()).map_err(|_| "token 数量超出支持范围".to_string())?;
+    if input_tokens == 0 {
+        return Err("运行时返回空 token 计数".into());
+    }
+    Ok(ContextBudgetResponse {
+        n_ctx,
+        input_tokens,
+    })
 }
 
 // 处理"启动部署"请求的异步函数
@@ -145,3 +323,7 @@ fn api_error(status: StatusCode, message: &str) -> Response {
         // 元组 (StatusCode, Json<T>) 会自动序列化为对应状态码 + JSON body
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "node_deployment_api_tests.rs"]
+mod tests;
