@@ -210,6 +210,104 @@ async fn download_windows_aria2(target: &Aria2Target) -> Aria2Result<PathBuf> {
     Ok(target.executable_path.clone())
 }
 
+async fn install_build_dependencies(target: &Aria2Target) -> Aria2Result<()> {
+    match target.build_route {
+        BuildRoute::Homebrew => {
+            execute_package_install(
+                target,
+                "brew",
+                &[
+                    "install", "c-ares", "libssh2", "sqlite", "gettext", "pkgconf",
+                ],
+            )
+            .await
+        }
+        BuildRoute::Apt => {
+            execute_package_install(
+                target,
+                "apt-get",
+                &[
+                    "install",
+                    "-y",
+                    "build-essential",
+                    "libssl-dev",
+                    "libssh2-1-dev",
+                    "libc-ares-dev",
+                    "libxml2-dev",
+                    "zlib1g-dev",
+                    "libsqlite3-dev",
+                    "pkg-config",
+                    "gettext",
+                    "xz-utils",
+                ],
+            )
+            .await
+        }
+        BuildRoute::Dnf => {
+            execute_package_install(
+                target,
+                "dnf",
+                &[
+                    "install",
+                    "-y",
+                    "gcc",
+                    "gcc-c++",
+                    "make",
+                    "openssl-devel",
+                    "libssh2-devel",
+                    "c-ares-devel",
+                    "libxml2-devel",
+                    "zlib-devel",
+                    "sqlite-devel",
+                    "pkgconf-pkg-config",
+                    "gettext-devel",
+                    "xz",
+                ],
+            )
+            .await
+        }
+        BuildRoute::WindowsZip => Err(Aria2Error::ProcessError(
+            "Windows ZIP 路线不安装源码构建依赖".to_string(),
+        )),
+    }
+}
+
+async fn execute_package_install(
+    target: &Aria2Target,
+    program: &str,
+    args: &[&str],
+) -> Aria2Result<()> {
+    let mut command = match target.build_route {
+        BuildRoute::Homebrew => {
+            let mut command = tokio::process::Command::new(program);
+            command.args(args);
+            command
+        }
+        BuildRoute::Apt | BuildRoute::Dnf => {
+            let mut command = tokio::process::Command::new("pkexec");
+            command.arg(program).args(args);
+            command
+        }
+        BuildRoute::WindowsZip => {
+            return Err(Aria2Error::ProcessError(
+                "Windows ZIP 路线不运行包管理器".to_string(),
+            ));
+        }
+    };
+
+    let status = command
+        .status()
+        .await
+        .map_err(|error| Aria2Error::ProcessError(format!("启动包管理器失败: {error}")))?;
+    if !status.success() {
+        return Err(Aria2Error::ProcessError(format!(
+            "包管理器命令失败，退出状态: {status}"
+        )));
+    }
+
+    Ok(())
+}
+
 // 输入：HTTP 客户端、下载地址和目标文件路径。
 // 功能：请求远程资源并将响应内容写入指定文件。
 // 错误：请求、HTTP 状态、读取响应或写文件失败时返回 DownloadError。
