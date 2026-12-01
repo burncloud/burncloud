@@ -6,6 +6,119 @@ use reqwest::Client;
 use crate::constants::{get_burncloud_dir, ARIA2_BACKUP_URL, ARIA2_MAIN_URL};
 use crate::error::{Aria2Error, Aria2Result};
 
+#[derive(Clone, Copy)]
+enum BuildRoute {
+    WindowsZip,
+    Homebrew,
+    Apt,
+    Dnf,
+}
+
+#[derive(Clone, Copy)]
+enum Architecture {
+    X86_64,
+    Aarch64,
+}
+
+struct Aria2Target {
+    build_route: BuildRoute,
+    architecture: Architecture,
+    data_dir: PathBuf,
+    executable_path: PathBuf,
+}
+
+fn resolve_aria2_target() -> Aria2Result<Aria2Target> {
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => Architecture::X86_64,
+        "aarch64" => Architecture::Aarch64,
+        _ => {
+            return Err(Aria2Error::ConfigError(format!(
+                "不支持的 CPU 架构: {}",
+                std::env::consts::ARCH
+            )));
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    let (build_route, home, executable_name) = {
+        if !matches!(architecture, Architecture::X86_64) {
+            return Err(Aria2Error::ConfigError("Windows 仅支持 x86_64".to_string()));
+        }
+        (
+            BuildRoute::WindowsZip,
+            std::env::var_os("USERPROFILE").map(PathBuf::from),
+            "aria2c.exe",
+        )
+    };
+
+    #[cfg(target_os = "macos")]
+    let (build_route, home, executable_name) = (
+        BuildRoute::Homebrew,
+        std::env::var_os("HOME").map(PathBuf::from),
+        "aria2c",
+    );
+
+    #[cfg(target_os = "linux")]
+    let (build_route, home, executable_name) = (
+        linux_build_route()?,
+        std::env::var_os("HOME").map(PathBuf::from),
+        "aria2c",
+    );
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    return Err(Aria2Error::ConfigError(format!(
+        "不支持的操作系统: {}",
+        std::env::consts::OS
+    )));
+
+    let home = home.ok_or_else(|| Aria2Error::ConfigError("无法取得用户主目录".to_string()))?;
+    let data_dir = match build_route {
+        BuildRoute::WindowsZip => home.join("AppData").join("Local").join("BurnCloud"),
+        BuildRoute::Homebrew => home
+            .join("Library")
+            .join("Application Support")
+            .join("BurnCloud"),
+        BuildRoute::Apt | BuildRoute::Dnf => home.join(".local").join("share").join("BurnCloud"),
+    };
+    let executable_path = data_dir.join(executable_name);
+
+    Ok(Aria2Target {
+        build_route,
+        architecture,
+        data_dir,
+        executable_path,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_build_route() -> Aria2Result<BuildRoute> {
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .map_err(|error| Aria2Error::ConfigError(format!("无法读取 Linux 发行版信息: {error}")))?;
+    let mut id = None;
+    let mut id_like = None;
+    for line in os_release.lines() {
+        if let Some(value) = line.strip_prefix("ID=") {
+            id = Some(value.trim_matches('"'));
+        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+            id_like = Some(value.trim_matches('"'));
+        }
+    }
+
+    let distro = id.unwrap_or_default();
+    let distro_like = id_like.unwrap_or_default();
+    if matches!(distro, "ubuntu" | "debian")
+        || distro_like.split_whitespace().any(|id| id == "debian")
+    {
+        Ok(BuildRoute::Apt)
+    } else if distro == "fedora" || distro_like.split_whitespace().any(|id| id == "fedora") {
+        Ok(BuildRoute::Dnf)
+    } else {
+        Err(Aria2Error::ConfigError(format!(
+            "不支持的 Linux 发行版: {distro}"
+        )))
+    }
+}
+
 // ============================================================================
 // Aria2 下载功能
 // ============================================================================
