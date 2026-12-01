@@ -20,6 +20,24 @@ struct AttachmentTarget {
     base_url: String,
 }
 
+/// 本机模型路由准入失败的首个具体原因。
+///
+/// # Notes
+/// 分类顺序与严格准入检查一致；诊断不会改变原有拒绝行为。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAdmissionRejection {
+    AttachmentMissing,
+    IdentityMismatch,
+    LifecycleBlocked,
+    Unresolved,
+    Faulted,
+    ProbeUnhealthy,
+    CapacityUnavailable,
+    HeartbeatStale,
+    ManagerEpochMismatch,
+    ManagerInactive,
+    ConcurrencyLimit,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Absent,
@@ -591,22 +609,50 @@ impl LocalAttachmentState {
         Ok((target, channel))
     }
 
+    #[cfg(test)]
     pub(crate) fn lifecycle_allows(&self, id: i32, model: &str, base_url: &str) -> bool {
+        self.lifecycle_rejection(id, model, base_url).is_none()
+    }
+
+    /// 返回本机候选未通过准入时的首个原因，不改变准入结果。
+    ///
+    /// # Examples
+    ///
+    /// `None` 表示该候选通过生命周期准入；`Some(reason)` 可用于安全诊断。
+    ///
+    /// # Notes
+    ///
+    /// 若多个条件同时不满足，仅返回与准入检查顺序相同的第一个原因。
+    pub(crate) fn lifecycle_rejection(
+        &self,
+        id: i32,
+        model: &str,
+        base_url: &str,
+    ) -> Option<LocalAdmissionRejection> {
         debug_assert!(id > 0);
         let index = self
             .index
             .lock()
             .unwrap_or_else(|_| panic!("local attachment index poisoned"));
         let Some(target) = index.ids.get(&id) else {
-            return false;
+            return Some(LocalAdmissionRejection::AttachmentMissing);
         };
-        target.model == model
-            && target.base_url == base_url
-            && index.targets.get(target).is_some_and(|slot| {
-                slot.id == Some(id)
-                    && slot_ready(slot, &index, Instant::now())
-                    && slot.in_flight.load(Ordering::Acquire) < effective_concurrency(slot, &index)
-            })
+        if target.model != model || target.base_url != base_url {
+            return Some(LocalAdmissionRejection::IdentityMismatch);
+        }
+        let Some(slot) = index.targets.get(target) else {
+            return Some(LocalAdmissionRejection::AttachmentMissing);
+        };
+        if slot.id != Some(id) {
+            return Some(LocalAdmissionRejection::IdentityMismatch);
+        }
+        if let Some(rejection) = slot_lifecycle_rejection(slot, &index, Instant::now()) {
+            return Some(rejection);
+        }
+        if slot.in_flight.load(Ordering::Acquire) >= effective_concurrency(slot, &index) {
+            return Some(LocalAdmissionRejection::ConcurrencyLimit);
+        }
+        None
     }
 
     #[expect(clippy::panic_in_result_fn, reason = "共享索引中毒是内部不变量损坏")]
@@ -863,20 +909,48 @@ fn effective_concurrency(slot: &AttachmentSlot, index: &AttachmentIndex) -> u32 
         .map_or(configured, |capacity| configured.min(capacity.free_slots))
 }
 
+// 诊断与派发共用同一组状态门槛，避免拒绝分类和准入结果漂移。
+fn slot_lifecycle_rejection(
+    slot: &AttachmentSlot,
+    index: &AttachmentIndex,
+    now: Instant,
+) -> Option<LocalAdmissionRejection> {
+    if slot.lifecycle != Lifecycle::Attached {
+        return Some(LocalAdmissionRejection::LifecycleBlocked);
+    }
+    if slot.unresolved {
+        return Some(LocalAdmissionRejection::Unresolved);
+    }
+    if slot.faulted {
+        return Some(LocalAdmissionRejection::Faulted);
+    }
+    if !slot.probe_healthy {
+        return Some(LocalAdmissionRejection::ProbeUnhealthy);
+    }
+    if slot.generation != 0
+        && !slot
+            .capacity
+            .is_some_and(|capacity| capacity.free_slots > 0)
+    {
+        return Some(LocalAdmissionRejection::CapacityUnavailable);
+    }
+    if !slot
+        .heartbeat
+        .is_some_and(|at| now.duration_since(at) < HEARTBEAT_TTL)
+    {
+        return Some(LocalAdmissionRejection::HeartbeatStale);
+    }
+    if slot.epoch != index.epoch {
+        return Some(LocalAdmissionRejection::ManagerEpochMismatch);
+    }
+    if index.epoch != 0 && !index.manager_active {
+        return Some(LocalAdmissionRejection::ManagerInactive);
+    }
+    None
+}
+
 fn slot_ready(slot: &AttachmentSlot, index: &AttachmentIndex, now: Instant) -> bool {
-    slot.lifecycle == Lifecycle::Attached
-        && !slot.unresolved
-        && !slot.faulted
-        && slot.probe_healthy
-        && (slot.generation == 0
-            || slot
-                .capacity
-                .is_some_and(|capacity| capacity.free_slots > 0))
-        && slot
-            .heartbeat
-            .is_some_and(|t| now.duration_since(t) < HEARTBEAT_TTL)
-        && slot.epoch == index.epoch
-        && (index.epoch == 0 || index.manager_active)
+    slot_lifecycle_rejection(slot, index, now).is_none()
 }
 
 pub(crate) struct LocalDispatchPermit {

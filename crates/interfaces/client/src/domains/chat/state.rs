@@ -8,10 +8,48 @@ use super::model::{
     PreparationEvent, PreparationStage, PreparedModel,
 };
 
+// 失败轮次仍留在 UI，但只有完整成功的用户/助手配对可以成为后续模型上下文。
+fn completed_generation_history(messages: &[ChatMessage]) -> Vec<HistoryMessage> {
+    let mut history = Vec::new();
+    let mut pending_user = None;
+
+    for message in messages {
+        if message.preparation.is_some() {
+            continue;
+        }
+        match message.role {
+            MessageRole::User => pending_user = Some(message),
+            MessageRole::Assistant => {
+                let Some(user) = pending_user.take() else {
+                    continue;
+                };
+                if user.error.is_none()
+                    && !user.content.trim().is_empty()
+                    && message.error.is_none()
+                    && !message.streaming
+                    && !message.content.trim().is_empty()
+                {
+                    history.push(HistoryMessage {
+                        role: MessageRole::User,
+                        content: user.content.clone(),
+                    });
+                    history.push(HistoryMessage {
+                        role: MessageRole::Assistant,
+                        content: message.content.clone(),
+                    });
+                }
+            }
+            MessageRole::System => pending_user = None,
+        }
+    }
+    history
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct GenerationPlan {
     pub(super) conversation_id: String,
     pub(super) generation_id: u64,
+    pub(super) assistant_message_index: usize,
     pub(super) request: Box<GenerationRequest>,
 }
 
@@ -82,6 +120,8 @@ pub(super) struct ChatState {
     draft: String,
     pending_draft: Option<String>,
     is_generating: bool,
+    generation_status: Option<String>,
+    generation_notice: Option<String>,
     sidebar_collapsed: bool,
     model_menu_open: bool,
     generation_id: u64,
@@ -109,6 +149,8 @@ impl Default for ChatState {
             draft: String::new(),
             pending_draft: None,
             is_generating: false,
+            generation_status: None,
+            generation_notice: None,
             sidebar_collapsed: false,
             model_menu_open: false,
             generation_id: 0,
@@ -162,6 +204,12 @@ impl ChatState {
     }
     pub(super) fn is_generating(&self) -> bool {
         self.is_generating
+    }
+    pub(super) fn generation_status(&self) -> Option<&str> {
+        self.generation_status.as_deref()
+    }
+    pub(super) fn generation_notice(&self) -> Option<&str> {
+        self.generation_notice.as_deref()
     }
     pub(super) fn sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
@@ -1042,6 +1090,14 @@ impl ChatState {
             self.fail_preparation(error);
             return None;
         }
+        if prepared
+            .route_model_id
+            .as_deref()
+            .is_none_or(|model_id| model_id.trim().is_empty())
+        {
+            self.invalid_preparation("部署成功结果缺少有效的路由模型标识");
+            return None;
+        }
         p.stage = PreparationStage::HealthChecking;
         p.stage = PreparationStage::Ready;
         // 解析出的版本此前只保存在流程卡片中，就绪查询还依赖模型目录中的同一版本。
@@ -1239,6 +1295,11 @@ impl ChatState {
                 .take(32)
                 .collect();
         }
+        let mut messages = completed_generation_history(&conversation.messages);
+        messages.push(HistoryMessage {
+            role: MessageRole::User,
+            content: draft.clone(),
+        });
         conversation.messages.push(ChatMessage {
             role: MessageRole::User,
             content: draft,
@@ -1250,18 +1311,7 @@ impl ChatState {
             error: None,
             preparation: None,
         });
-        let messages = conversation
-            .messages
-            .iter()
-            .filter(|message| {
-                message.preparation.is_none()
-                    && matches!(message.role, MessageRole::User | MessageRole::Assistant)
-            })
-            .map(|message| HistoryMessage {
-                role: message.role,
-                content: message.content.clone(),
-            })
-            .collect();
+        let assistant_message_index = conversation.messages.len();
         conversation.messages.push(ChatMessage {
             role: MessageRole::Assistant,
             content: String::new(),
@@ -1274,19 +1324,150 @@ impl ChatState {
             preparation: None,
         });
         self.is_generating = true;
+        self.generation_status = None;
+        self.generation_notice = None;
         self.generation_id = self.generation_id.wrapping_add(1);
         self.close_menus();
         Some(GenerationPlan {
             conversation_id,
             generation_id: self.generation_id,
+            assistant_message_index,
             request: Box::new(GenerationRequest {
                 prepared,
                 messages,
                 reasoning_effort,
+                continue_incomplete: false,
             }),
         })
     }
 
+    /// 只允许重试当前会话末尾失败的生成轮次。
+    pub(super) fn can_retry_generation(
+        &self,
+        conversation_id: &str,
+        assistant_index: usize,
+    ) -> bool {
+        if self.is_busy()
+            || self.status_loading
+            || self.status_error.is_some()
+            || !self.draft.trim().is_empty()
+            || !self.is_active_conversation(conversation_id)
+            || !self
+                .selected_model()
+                .is_some_and(|model| self.is_model_ready(model.id()))
+        {
+            return false;
+        }
+        let Some(conversation) = self
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+        else {
+            return false;
+        };
+        let Some(assistant) = conversation.messages.get(assistant_index) else {
+            return false;
+        };
+        if assistant_index + 1 != conversation.messages.len()
+            || assistant.role != MessageRole::Assistant
+            || assistant.streaming
+            || assistant.preparation.is_some()
+            || !assistant
+                .error
+                .as_ref()
+                .is_some_and(|error| error.operation == Operation::Generate)
+        {
+            return false;
+        }
+        let Some(user) = assistant_index
+            .checked_sub(1)
+            .and_then(|index| conversation.messages.get(index))
+        else {
+            return false;
+        };
+        user.role == MessageRole::User
+            && user.error.is_none()
+            && user.preparation.is_none()
+            && !user.content.trim().is_empty()
+    }
+
+    /// 复用失败轮次的问题与助手气泡；普通重试丢弃半截输出，手动续写保留它作为上下文。
+    pub(super) fn retry_generation(
+        &mut self,
+        conversation_id: &str,
+        assistant_index: usize,
+    ) -> Option<GenerationPlan> {
+        if !self.can_retry_generation(conversation_id, assistant_index) {
+            return None;
+        }
+        let selected = self.selected_model()?;
+        let prepared = self
+            .ready_models
+            .iter()
+            .find(|ready| {
+                ready.model.id == selected.id && selected.variants.contains(&ready.variant)
+            })?
+            .clone();
+        let conversation_id = conversation_id.to_owned();
+        let reasoning_effort = self.reasoning_effort;
+        let continue_incomplete = self
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .and_then(|conversation| conversation.messages.get(assistant_index))
+            .is_some_and(|message| {
+                message.error.as_ref().is_some_and(|error| {
+                    error.kind == ErrorKind::Incomplete
+                        || (error.kind == ErrorKind::ContextBudget && !message.content.is_empty())
+                })
+            });
+        let messages = {
+            let conversation = self.active_conversation_mut()?;
+            let user_index = assistant_index.checked_sub(1)?;
+            let user_content = conversation.messages.get(user_index)?.content.clone();
+            let mut messages = completed_generation_history(&conversation.messages[..user_index]);
+            messages.push(HistoryMessage {
+                role: MessageRole::User,
+                content: user_content,
+            });
+            let assistant = conversation.messages.get_mut(assistant_index)?;
+            if continue_incomplete {
+                messages.push(HistoryMessage {
+                    role: MessageRole::Assistant,
+                    content: assistant.content.clone(),
+                });
+                messages.push(HistoryMessage {
+                    role: MessageRole::User,
+                    content: "请从上一条回复结束处继续，不要重复已经完成的内容。".into(),
+                });
+            } else {
+                assistant.content.clear();
+                assistant.thinking = None;
+            }
+            assistant.thinking_open = true;
+            assistant.streaming = true;
+            assistant.copied = false;
+            assistant.metrics = None;
+            assistant.error = None;
+            messages
+        };
+        self.is_generating = true;
+        self.generation_status = None;
+        self.generation_notice = None;
+        self.generation_id = self.generation_id.wrapping_add(1);
+        self.close_menus();
+        Some(GenerationPlan {
+            conversation_id,
+            generation_id: self.generation_id,
+            assistant_message_index: assistant_index,
+            request: Box::new(GenerationRequest {
+                prepared,
+                messages,
+                reasoning_effort,
+                continue_incomplete,
+            }),
+        })
+    }
     pub(super) fn is_generation_active(&self, plan: &GenerationPlan) -> bool {
         self.is_generating
             && self.generation_id == plan.generation_id
@@ -1302,9 +1483,23 @@ impl ChatState {
         if !self.is_generation_active(plan) {
             return false;
         }
+        let event = match event {
+            GenerationEvent::Status(status) => {
+                self.generation_status = Some(status);
+                return true;
+            }
+            GenerationEvent::Notice(notice) => {
+                self.generation_notice = Some(notice);
+                return true;
+            }
+            event => {
+                self.generation_status = None;
+                event
+            }
+        };
         let Some(message) = self
             .active_conversation_mut()
-            .and_then(|conversation| conversation.messages.last_mut())
+            .and_then(|conversation| conversation.messages.get_mut(plan.assistant_message_index))
         else {
             return false;
         };
@@ -1317,6 +1512,9 @@ impl ChatState {
                 .thinking
                 .get_or_insert_with(String::new)
                 .push_str(&chunk),
+            GenerationEvent::Status(_) => return false,
+            GenerationEvent::Notice(_) => return false,
+            GenerationEvent::ReplaceContent(content) => message.content = content,
         }
         true
     }
@@ -1329,9 +1527,70 @@ impl ChatState {
         if !self.is_generation_active(plan) {
             return false;
         }
+        if let Err(error) = &result {
+            if error.kind == ErrorKind::ContextBudget {
+                let Some(user_index) = plan.assistant_message_index.checked_sub(1) else {
+                    return false;
+                };
+                if plan.request.continue_incomplete {
+                    let marked = {
+                        let Some(conversation) = self.active_conversation_mut() else {
+                            return false;
+                        };
+                        let user_is_valid = conversation
+                            .messages
+                            .get(user_index)
+                            .is_some_and(|message| message.role == MessageRole::User);
+                        if !user_is_valid {
+                            return false;
+                        }
+                        let Some(assistant) =
+                            conversation.messages.get_mut(plan.assistant_message_index)
+                        else {
+                            return false;
+                        };
+                        if assistant.role != MessageRole::Assistant || !assistant.streaming {
+                            return false;
+                        }
+                        assistant.streaming = false;
+                        assistant.error = Some(error.clone());
+                        true
+                    };
+                    if !marked {
+                        return false;
+                    }
+                    self.is_generating = false;
+                    self.generation_status = None;
+                    self.generation_notice = Some(error.reason.clone());
+                    return true;
+                }
+                let restored_draft = {
+                    let Some(conversation) = self.active_conversation_mut() else {
+                        return false;
+                    };
+                    let Some(user_message) = conversation.messages.get(user_index) else {
+                        return false;
+                    };
+                    if user_message.role != MessageRole::User
+                        || user_message.error.is_some()
+                        || user_message.preparation.is_some()
+                    {
+                        return false;
+                    }
+                    let draft = user_message.content.clone();
+                    conversation.messages.truncate(user_index);
+                    draft
+                };
+                self.draft = restored_draft;
+                self.is_generating = false;
+                self.generation_status = None;
+                self.generation_notice = Some(error.reason.clone());
+                return true;
+            }
+        }
         let Some(message) = self
             .active_conversation_mut()
-            .and_then(|conversation| conversation.messages.last_mut())
+            .and_then(|conversation| conversation.messages.get_mut(plan.assistant_message_index))
         else {
             return false;
         };
@@ -1341,6 +1600,7 @@ impl ChatState {
             Err(error) => message.error = Some(error),
         }
         self.is_generating = false;
+        self.generation_status = None;
         true
     }
 
@@ -1349,11 +1609,17 @@ impl ChatState {
             return;
         }
         self.is_generating = false;
+        self.generation_status = None;
         self.generation_id = self.generation_id.wrapping_add(1);
         if let Some(conversation) = self.active_conversation_mut() {
             if let Some(message) = conversation.messages.last_mut() {
                 if message.role == MessageRole::Assistant {
                     message.streaming = false;
+                    message.error = Some(ChatError {
+                        kind: ErrorKind::Cancelled,
+                        operation: Operation::Generate,
+                        reason: "生成已中断，未完成内容不会进入后续上下文".into(),
+                    });
                 }
             }
         }
