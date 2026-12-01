@@ -177,6 +177,39 @@ pub async fn download_aria2() -> Aria2Result<PathBuf> {
     }
 }
 
+fn create_download_client() -> Aria2Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| Aria2Error::DownloadError(error.to_string()))
+}
+
+async fn download_windows_aria2(target: &Aria2Target) -> Aria2Result<PathBuf> {
+    let client = create_download_client()?;
+    let zip_path = target.data_dir.join("aria2.zip");
+
+    if let Err(primary_error) = download_file(&client, ARIA2_MAIN_URL, &zip_path).await {
+        download_file(&client, ARIA2_BACKUP_URL, &zip_path)
+            .await
+            .map_err(|backup_error| {
+                Aria2Error::DownloadError(format!(
+                    "主下载源失败: {primary_error}; 备用下载源失败: {backup_error}"
+                ))
+            })?;
+    }
+
+    extract_aria2(&zip_path, &target.data_dir)?;
+    if !target.executable_path.is_file() {
+        return Err(Aria2Error::DownloadError(
+            "解压后未找到 aria2c.exe".to_string(),
+        ));
+    }
+
+    // ZIP 仅用于本次解压；清理失败不影响已校验的成品文件。
+    drop(std::fs::remove_file(zip_path));
+    Ok(target.executable_path.clone())
+}
+
 // 输入：HTTP 客户端、下载地址和目标文件路径。
 // 功能：请求远程资源并将响应内容写入指定文件。
 // 错误：请求、HTTP 状态、读取响应或写文件失败时返回 DownloadError。
