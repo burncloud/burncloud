@@ -31,7 +31,7 @@ struct Aria2Target {
 }
 
 fn resolve_aria2_target() -> Aria2Result<Aria2Target> {
-    let architecture = match std::env::consts::ARCH {
+    let _architecture = match std::env::consts::ARCH {
         "x86_64" => Architecture::X86_64,
         "aarch64" => Architecture::Aarch64,
         _ => {
@@ -44,7 +44,7 @@ fn resolve_aria2_target() -> Aria2Result<Aria2Target> {
 
     #[cfg(target_os = "windows")]
     let (build_route, home, executable_name) = {
-        if !matches!(architecture, Architecture::X86_64) {
+        if !matches!(_architecture, Architecture::X86_64) {
             return Err(Aria2Error::ConfigError("Windows 仅支持 x86_64".to_string()));
         }
         (

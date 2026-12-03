@@ -136,7 +136,7 @@ pub fn ChatHome() -> Element {
             aside { class: sidebar_class,
                 div { class: "chat-sidebar-header desktop-drag-region", onmousedown: start_chat_window_drag,
                     a { class: "chat-brand desktop-no-drag", onmousedown: stop_chat_window_drag, href: "/home", aria_label: "BurnCloud Chat 首页",
-                        span { class: "chat-brand-logo", Logo { size: 20 } }
+                        span { class: "chat-brand-logo", Logo { size: 36 } }
                         strong { "BurnCloud" }
                     }
                     if !snapshot.sidebar_collapsed() {
