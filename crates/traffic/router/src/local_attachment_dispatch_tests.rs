@@ -570,6 +570,43 @@ async fn streaming_chat(state: AppState, model: &str, path: &str) -> Response {
 }
 
 #[tokio::test]
+async fn full_local_model_returns_busy_without_queue_and_recovers_after_release() {
+    let fixture = Fixture::new("busy:slots").await;
+    let local = LocalAttachmentState::for_database(&fixture.db);
+    local.configure(3).unwrap();
+    let (url, server) = upstream(Router::new().fallback(axum::routing::post(|| async {
+        axum::Json(response_json("busy:slots"))
+    })))
+    .await;
+    let id = fixture.attach("busy:slots", &url).await;
+    let permits = (0..3)
+        .map(|_| {
+            local
+                .try_acquire(id.0, "busy:slots", &url)
+                .expect("前三个请求应取得槽位")
+        })
+        .collect::<Vec<_>>();
+
+    let busy = chat(fixture.state.clone(), "busy:slots", "/v1/chat/completions").await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value =
+        serde_json::from_slice(&busy.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"]["code"], "local_model_busy");
+    assert_eq!(body["error"]["message"], "本地模型当前繁忙，请稍后重试");
+
+    drop(permits);
+    assert_eq!(
+        chat(fixture.state.clone(), "busy:slots", "/v1/chat/completions")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    stop(server).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn streaming_holds_slot_until_eof_or_cancel_on_both_send_paths() {
     for path in ["/v1/chat/completions", "/v1/completions"] {
         let fixture = Fixture::new("stream:slots").await;

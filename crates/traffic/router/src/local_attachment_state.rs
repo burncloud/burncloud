@@ -655,6 +655,29 @@ impl LocalAttachmentState {
         None
     }
 
+    pub(crate) fn model_saturated(&self, model: &str) -> bool {
+        let index = self
+            .index
+            .lock()
+            .unwrap_or_else(|_| panic!("local attachment index poisoned"));
+        let now = Instant::now();
+        let mut has_healthy_target = false;
+        for (target, slot) in &index.targets {
+            if target.model != model || slot.id.is_none() || !slot_healthy(slot, &index, now) {
+                continue;
+            }
+            has_healthy_target = true;
+            let saturated = slot
+                .capacity
+                .is_some_and(|capacity| capacity.free_slots == 0)
+                || slot.in_flight.load(Ordering::Acquire) >= effective_concurrency(slot, &index);
+            if !saturated {
+                return false;
+            }
+        }
+        has_healthy_target
+    }
+
     #[expect(clippy::panic_in_result_fn, reason = "共享索引中毒是内部不变量损坏")]
     pub(crate) fn configure(&self, limit: u32) -> Result<(), LocalRouteAttachmentError> {
         debug_assert!(limit > 0);
@@ -662,9 +685,8 @@ impl LocalAttachmentState {
             .index
             .lock()
             .unwrap_or_else(|_| panic!("local attachment index poisoned"));
-        if (index.configured || index.epoch != 0 || index.targets.values().any(|s| s.id.is_some()))
-            && index.max_concurrency.max(1) != limit
-        {
+        // 尚未配置全局额度的直接挂载仍可继承 Server 启动配置；已配置或进入管理代次后禁止漂移。
+        if (index.configured || index.epoch != 0) && index.max_concurrency.max(1) != limit {
             return Err(LocalRouteAttachmentError::AttachFailed(
                 "local concurrency already initialized with a different limit".into(),
             ));
@@ -902,6 +924,7 @@ mod tests;
 mod dispatch_tests;
 
 const HEARTBEAT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_LOCAL_ROUTE_MAX_CONCURRENCY: u32 = 3;
 
 fn effective_concurrency(slot: &AttachmentSlot, index: &AttachmentIndex) -> u32 {
     let configured = index.max_concurrency.max(1);
@@ -953,6 +976,18 @@ fn slot_ready(slot: &AttachmentSlot, index: &AttachmentIndex, now: Instant) -> b
     slot_lifecycle_rejection(slot, index, now).is_none()
 }
 
+fn slot_healthy(slot: &AttachmentSlot, index: &AttachmentIndex, now: Instant) -> bool {
+    slot.lifecycle == Lifecycle::Attached
+        && !slot.unresolved
+        && !slot.faulted
+        && slot.probe_healthy
+        && slot
+            .heartbeat
+            .is_some_and(|at| now.duration_since(at) < HEARTBEAT_TTL)
+        && slot.epoch == index.epoch
+        && (index.epoch == 0 || index.manager_active)
+}
+
 pub(crate) struct LocalDispatchPermit {
     local: Arc<LocalAttachmentState>,
     id: i32,
@@ -1001,7 +1036,7 @@ impl Drop for LocalDispatchPermit {
 pub(crate) fn configured_concurrency() -> Result<u32, LocalRouteAttachmentError> {
     match std::env::var("BURNCLOUD_LOCAL_ROUTE_MAX_CONCURRENCY") {
         Ok(raw) => parse_concurrency(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_LOCAL_ROUTE_MAX_CONCURRENCY),
         Err(error) => Err(LocalRouteAttachmentError::AttachFailed(format!(
             "BURNCLOUD_LOCAL_ROUTE_MAX_CONCURRENCY: {error}"
         ))),

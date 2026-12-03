@@ -650,6 +650,37 @@ fn only_reporting_success_marks_ready_and_resumes_pending_message_once() {
 }
 
 #[test]
+fn generation_failure_preserves_partial_streamed_content() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("长回复发生中断".into());
+    let plan = state.begin_generation().expect("生成计划");
+    assert!(chunk(&mut state, &plan, "已收到的部分"));
+    assert!(chunk(&mut state, &plan, "回复内容"));
+
+    let error = ChatError {
+        kind: ErrorKind::ExecutionFailed,
+        operation: Operation::Generate,
+        reason: "数据面连续 120 秒没有返回数据".into(),
+    };
+    assert!(state.complete_generation(&plan, Err(error)));
+
+    let message = state
+        .active_conversation()
+        .expect("原会话")
+        .messages
+        .last()
+        .expect("原助手消息");
+    assert_eq!(message.content, "已收到的部分回复内容");
+    assert_eq!(
+        message.error.as_ref().map(|error| error.reason.as_str()),
+        Some("数据面连续 120 秒没有返回数据")
+    );
+    assert!(!message.streaming);
+    assert!(!state.is_generating());
+}
+
+#[test]
 fn download_without_pending_message_does_not_send_an_unsent_draft() {
     let mut state = selected_chat();
     state.set_draft("尚未点击发送".into());
@@ -741,7 +772,7 @@ fn ready_state_is_shared_by_conversations_but_reset_in_a_new_client_session() {
         state.send_message(),
         Some(ChatAction::Generate(_))
     ));
-    state.interrupt_generation();
+    drop(state.interrupt_active_generations());
     assert!(state.select_conversation(&original));
     assert!(state.is_model_ready(MODEL));
     assert!(!ChatState::default().is_model_ready(MODEL));
@@ -757,7 +788,7 @@ fn empty_message_generation_interruption_and_stale_chunks_are_safe() {
     state.set_draft("第一条消息".into());
     let plan = state.begin_generation().expect("就绪模型");
     assert!(chunk(&mut state, &plan, "部分内容"));
-    state.interrupt_generation();
+    drop(state.interrupt_active_generations());
     assert!(!chunk(&mut state, &plan, "迟到分段"));
     assert!(!state.complete_generation(&plan, Ok(None)));
     assert!(!state.is_generating());
@@ -838,6 +869,38 @@ fn failed_generation_turn_is_excluded_but_kept_visible() {
         .messages
         .iter()
         .any(|message| message.role == MessageRole::User && message.content == "失败提问"));
+}
+
+#[test]
+fn restored_partial_generation_remains_excluded_from_future_context() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("未完成的问题".into());
+    let plan = state.begin_generation().expect("开始生成");
+    assert!(state.generation_event(&plan, GenerationEvent::Content("未完成的部分回复".into())));
+    assert!(state.complete_generation(
+        &plan,
+        Err(ChatError {
+            kind: ErrorKind::ExecutionFailed,
+            operation: Operation::Generate,
+            reason: "模拟连接中断".into(),
+        })
+    ));
+
+    let restored = ChatState::from_history(state.history_snapshot());
+    let conversation = restored.active_conversation().expect("恢复的会话");
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(
+        conversation.messages[1]
+            .error
+            .as_ref()
+            .map(|error| error.kind),
+        Some(ErrorKind::Cancelled)
+    );
+    assert!(
+        !restored.history_snapshot().conversations[0].messages[1].completed,
+        "失败的部分回复在恢复后仍必须保持未完成"
+    );
 }
 
 #[test]
@@ -1107,7 +1170,7 @@ fn scheduler_wait_status_is_visible_and_cancellation_clears_it() {
         GenerationEvent::Status("模型繁忙，2 秒后自动重试…".into())
     ));
     assert_eq!(state.generation_status(), Some("模型繁忙，2 秒后自动重试…"));
-    state.interrupt_generation();
+    drop(state.interrupt_active_generations());
     assert_eq!(state.generation_status(), None);
 }
 #[test]
@@ -1155,6 +1218,132 @@ fn copy_and_thinking_only_modify_the_target_assistant_message() {
     assert!(state.toggle_thinking(&id, 1));
     assert!(!state.active_conversation().expect("会话").messages[1].thinking_open);
     assert!(!state.toggle_thinking(&id, 0));
+}
+
+#[test]
+fn generation_continues_and_completes_in_its_origin_conversation_after_switch() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("切换期间继续生成".into());
+    let plan = state.begin_generation().expect("生成计划");
+    let origin_conversation = plan.conversation_id.clone();
+
+    state.new_conversation();
+    let new_conversation = state.active_conversation().expect("新会话").id.clone();
+    assert_ne!(origin_conversation, new_conversation);
+    assert!(state.is_generation_active(&plan));
+    assert!(chunk(&mut state, &plan, "后台续写"));
+    assert!(state.complete_generation(&plan, Ok(None)));
+    assert!(!state.is_generating());
+    assert!(state.is_active_conversation(&new_conversation));
+
+    assert!(state.select_conversation(&origin_conversation));
+    let reply = state
+        .active_conversation()
+        .expect("原会话")
+        .messages
+        .last()
+        .expect("助手回复");
+    assert_eq!(reply.content, "后台续写");
+    assert!(!reply.streaming);
+}
+
+#[test]
+fn overlapping_generations_update_their_own_messages_and_remain_active_until_done() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+
+    state.set_draft("第一条问题".into());
+    let first = state.begin_generation().expect("第一条生成");
+    state.set_draft("第二条问题".into());
+    let second = state
+        .begin_generation()
+        .expect("生成期间仍可发送第二条问题");
+
+    assert!(state.is_generating());
+    assert!(chunk(&mut state, &first, "第一条回复"));
+    assert!(chunk(&mut state, &second, "第二条回复"));
+    assert!(state.complete_generation(&second, Ok(None)));
+    assert!(state.is_generating(), "第一条回复仍在生成");
+    assert!(state.complete_generation(&first, Ok(None)));
+    assert!(!state.is_generating());
+
+    let messages = &state.active_conversation().expect("会话").messages;
+    assert_eq!(messages[1].content, "第一条回复");
+    assert_eq!(messages[3].content, "第二条回复");
+    assert!(!messages[1].streaming);
+    assert!(!messages[3].streaming);
+}
+
+#[test]
+fn context_budget_failure_does_not_remove_a_later_active_turn() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+
+    state.set_draft("第一条问题".into());
+    let first = state.begin_generation().expect("第一条生成");
+    state.set_draft("第二条问题".into());
+    let second = state.begin_generation().expect("并行生成");
+
+    assert!(state.complete_generation(
+        &first,
+        Err(ChatError {
+            kind: ErrorKind::ContextBudget,
+            operation: Operation::Generate,
+            reason: "当前问题超过模型上下文窗口".into(),
+        })
+    ));
+    assert!(!state.is_generation_active(&first));
+    assert!(state.is_generation_active(&second));
+    assert_eq!(state.draft(), "");
+    let messages = &state.active_conversation().expect("会话").messages;
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0].content, "第一条问题");
+    assert_eq!(
+        messages[1].error.as_ref().map(|error| error.kind),
+        Some(ErrorKind::ContextBudget)
+    );
+    assert!(messages[3].streaming);
+
+    assert!(chunk(&mut state, &second, "第二条回复"));
+    assert!(state.complete_generation(&second, Ok(None)));
+    assert_eq!(
+        state.active_conversation().expect("会话").messages[3].content,
+        "第二条回复"
+    );
+}
+
+#[test]
+fn generations_in_separate_conversations_complete_without_cross_writing() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("first conversation".into());
+    let first = state.begin_generation().expect("first generation");
+    let first_conversation = first.conversation_id.clone();
+
+    state.new_conversation();
+    state.set_draft("second conversation".into());
+    let second = state.begin_generation().expect("second generation");
+    let second_conversation = second.conversation_id.clone();
+    assert_ne!(first_conversation, second_conversation);
+
+    assert!(chunk(&mut state, &first, "first reply"));
+    assert!(chunk(&mut state, &second, "second reply"));
+    assert!(state.complete_generation(&first, Ok(None)));
+    assert!(state.is_generating());
+    assert!(state.complete_generation(&second, Ok(None)));
+    assert!(!state.is_generating());
+
+    assert!(state.select_conversation(&first_conversation));
+    assert_eq!(
+        state.active_conversation().expect("first").messages[1].content,
+        "first reply"
+    );
+    assert!(state.select_conversation(&second_conversation));
+    assert_eq!(
+        state.active_conversation().expect("second").messages[1].content,
+        "second reply"
+    );
 }
 
 #[test]
