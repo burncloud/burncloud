@@ -541,6 +541,139 @@ impl EvidenceAttacher {
 }
 
 #[tokio::test]
+async fn model_is_saturated_only_when_every_healthy_target_is_full() {
+    let (_file, db) = database().await;
+    let state = LocalAttachmentState::for_database(&db);
+    state.configure(2).unwrap();
+    let epoch = state.claim_manager().unwrap();
+    state.activate_manager(epoch).unwrap();
+
+    let first_target = attachment("shared-model");
+    let mut second_target = first_target.clone();
+    second_target.base_url = "http://127.0.0.2:18080".into();
+    let first_id = state
+        .attach(
+            &db,
+            first_target.clone(),
+            Some(Instant::now()),
+            7,
+            Some(LocalRouteCapacity {
+                total_slots: 1,
+                free_slots: 1,
+                observed_at_unix_ms: 1,
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+    let second_id = state
+        .attach(
+            &db,
+            second_target.clone(),
+            Some(Instant::now()),
+            7,
+            Some(LocalRouteCapacity {
+                total_slots: 1,
+                free_slots: 1,
+                observed_at_unix_ms: 1,
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let first_permit = state
+        .try_acquire(first_id.0, &first_target.model, &first_target.base_url)
+        .unwrap();
+    assert!(!state.model_saturated(&first_target.model));
+    let second_permit = state
+        .try_acquire(second_id.0, &second_target.model, &second_target.base_url)
+        .unwrap();
+    assert!(state.model_saturated(&first_target.model));
+
+    drop((first_permit, second_permit));
+    state.stop_manager(epoch);
+    db.get_connection().unwrap().pool().close().await;
+}
+
+#[tokio::test]
+async fn three_runtime_slots_admit_concurrent_requests_and_recover_after_capacity_refresh() {
+    let (_file, db) = database().await;
+    let state = LocalAttachmentState::for_database(&db);
+    state.configure(3).unwrap();
+    let epoch = state.claim_manager().unwrap();
+    state.activate_manager(epoch).unwrap();
+    let target = attachment("capacity-three");
+    let id = state
+        .attach(
+            &db,
+            target.clone(),
+            Some(Instant::now()),
+            7,
+            Some(LocalRouteCapacity {
+                total_slots: 3,
+                free_slots: 3,
+                observed_at_unix_ms: 1,
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let first = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    let second = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    let third = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    assert!(state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .is_none());
+    assert!(state.model_saturated(&target.model));
+
+    state
+        .record_heartbeat(
+            id.0,
+            7,
+            &target.base_url,
+            true,
+            Some(LocalRouteCapacity {
+                total_slots: 3,
+                free_slots: 0,
+                observed_at_unix_ms: 2,
+            }),
+        )
+        .unwrap();
+    drop((first, second, third));
+    assert!(!state.lifecycle_allows(id.0, &target.model, &target.base_url));
+
+    state
+        .record_heartbeat(
+            id.0,
+            7,
+            &target.base_url,
+            true,
+            Some(LocalRouteCapacity {
+                total_slots: 3,
+                free_slots: 3,
+                observed_at_unix_ms: 3,
+            }),
+        )
+        .unwrap();
+    assert!(state.lifecycle_allows(id.0, &target.model, &target.base_url));
+    assert!(!state.model_saturated(&target.model));
+    let recovered = state
+        .try_acquire(id.0, &target.model, &target.base_url)
+        .unwrap();
+    drop(recovered);
+    state.stop_manager(epoch);
+    db.get_connection().unwrap().pool().close().await;
+}
+
+#[tokio::test]
 async fn runtime_capacity_is_required_for_dynamic_route_admission() {
     let (_file, db) = database().await;
     let state = LocalAttachmentState::for_database(&db);
@@ -818,4 +951,5 @@ fn concurrency_configuration_is_strict_and_does_not_preallocate() {
     }
     assert_eq!(parse_concurrency("1").unwrap(), 1);
     assert_eq!(parse_concurrency("4294967295").unwrap(), u32::MAX);
+    assert_eq!(DEFAULT_LOCAL_ROUTE_MAX_CONCURRENCY, 3);
 }

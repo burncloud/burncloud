@@ -5,6 +5,31 @@
 
 use super::*;
 
+#[test]
+fn only_local_model_capacity_503_is_classified_as_local_busy() {
+    let local_busy = SseError {
+        code: Some("local_model_busy".into()),
+        rejected_by: None,
+    };
+    let scheduler_busy = SseError {
+        code: Some("no_available_channels".into()),
+        rejected_by: Some("scheduler".into()),
+    };
+
+    assert!(is_local_model_busy(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        Some(&local_busy)
+    ));
+    assert!(!is_local_model_busy(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        Some(&scheduler_busy)
+    ));
+    assert!(!is_local_model_busy(
+        reqwest::StatusCode::BAD_GATEWAY,
+        Some(&local_busy)
+    ));
+}
+
 async fn read_test_json_request(stream: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
     use tokio::io::AsyncReadExt;
 

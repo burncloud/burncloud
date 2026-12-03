@@ -13,14 +13,14 @@ use crate::shared::ui::{GlobalStyle, Icon, IconName, Logo};
 use dioxus::core::{Runtime, Task};
 use dioxus::prelude::*;
 use keyboard_types::{Key, Modifiers};
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 /// 只在当前组件树中注入，不建立全局服务注册器。
 #[derive(Clone)]
 pub(super) struct BackendHandle(pub(super) Rc<dyn ChatBackend>);
 
 #[derive(Clone, Copy)]
-struct GenerationTask(Signal<Option<Task>>);
+struct GenerationTask(Signal<Vec<(u64, Task)>>);
 
 #[derive(Clone, Copy)]
 struct PreparationTask(Signal<Option<(u64, Task)>>);
@@ -40,6 +40,29 @@ fn stop_chat_window_drag(event: Event<MouseData>) {
     event.stop_propagation();
 }
 
+// 浏览器本地记录跟随状态，避免每个流式 token 都覆盖用户的历史滚动位置。
+const CHAT_SCROLL_SCRIPT: &str = r#"
+const scroller = document.querySelector('.chat-message-scroll');
+if (scroller) {
+    const conversationId = scroller.dataset.conversationId || '';
+    if (scroller.dataset.scrollConversationId !== conversationId) {
+        scroller.dataset.scrollConversationId = conversationId;
+        scroller.dataset.followingBottom = 'true';
+    }
+    if (scroller.dataset.scrollTracking !== 'true') {
+        scroller.dataset.scrollTracking = 'true';
+        scroller.addEventListener('scroll', () => {
+            scroller.dataset.followingBottom = String(
+                scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 80,
+            );
+        }, { passive: true });
+    }
+    if (scroller.dataset.followingBottom === 'true') {
+        scroller.scrollTop = scroller.scrollHeight;
+    }
+}
+"#;
+
 /// 渲染带模型搜索和初始化卡片的 Chat 工作台。
 ///
 /// # Examples
@@ -54,7 +77,7 @@ fn stop_chat_window_drag(event: Event<MouseData>) {
 /// `/` 和 `/home` 使用同一组件。目录来自主服务的模型选择接口，与网关共用监听端口。
 /// 硬件检测与目录工件下载通过公开的 Node 接口完成；目录下载成功只表示文件已校验。
 /// `ArtifactReady` 不代表模型已经部署或可以推理。
-/// 状态只存在于当前客户端会话，目录可访问不代表已部署。
+/// 桌面客户端和 LiveView 会从运行进程的本地数据目录恢复对话记录；LiveView 会话共用该文件。目录可访问不代表已部署。
 #[component]
 pub fn ChatHome() -> Element {
     use_context_provider(|| {
@@ -62,11 +85,68 @@ pub fn ChatHome() -> Element {
             .unwrap_or_else(|| BackendHandle(Rc::new(HttpBackend::default())))
     });
     use_context_provider(|| ChatScope(Runtime::current().current_scope_id()));
-    let mut state = use_signal(|| try_consume_context::<ChatState>().unwrap_or_default());
-    let task = use_signal(|| None::<Task>);
+    #[cfg(feature = "desktop")]
+    let has_desktop_history_context = try_consume_context::<crate::DesktopChatHistory>().is_some();
+    #[cfg(not(feature = "desktop"))]
+    let has_desktop_history_context = false;
+    let local_history_enabled = super::history::local_history_enabled(has_desktop_history_context);
+    let mut state = use_signal(|| {
+        if let Some(initial) = try_consume_context::<ChatState>() {
+            return initial;
+        }
+        if local_history_enabled {
+            match super::history::load_state() {
+                Ok(Some(state)) => return state,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "加载本地 Chat 对话记录失败"),
+            }
+        }
+        ChatState::default()
+    });
+    let task = use_signal(Vec::<(u64, Task)>::new);
     use_context_provider(|| GenerationTask(task));
     let mut preparation_task = use_signal(|| None::<(u64, Task)>);
     use_context_provider(|| PreparationTask(preparation_task));
+    let mut history_save_task = use_signal(|| None::<Task>);
+    let last_saved_history = use_signal(|| state.read().history_snapshot());
+    let last_saved_user_messages = use_signal(|| state.read().history_user_message_count());
+    use_effect(move || {
+        let (is_generating, user_message_count) = {
+            let snapshot = state.read();
+            (
+                snapshot.is_generating(),
+                snapshot.history_user_message_count(),
+            )
+        };
+        if !local_history_enabled {
+            return;
+        }
+        let previous_user_message_count = *last_saved_user_messages.peek();
+        let new_user_message = user_message_count > previous_user_message_count;
+        if let Some(task) = history_save_task.peek().as_ref() {
+            task.cancel();
+        }
+        let mut last_saved_history = last_saved_history;
+        let mut last_saved_user_messages = last_saved_user_messages;
+        let save_task = spawn(async move {
+            // 新问题及非流式变更立即落盘；仅对连续到达的回复增量做短暂合并。
+            if is_generating && !new_user_message {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let snapshot = state.read().history_snapshot();
+            if *last_saved_history.read() == snapshot {
+                return;
+            }
+            match super::history::save(snapshot.clone()).await {
+                Ok(()) => {
+                    last_saved_history.set(snapshot);
+                    last_saved_user_messages.set(user_message_count);
+                }
+                Err(error) => tracing::warn!(%error, "保存本地 Chat 对话记录失败"),
+            }
+        });
+        history_save_task.set(Some(save_task));
+    });
     use_effect(move || {
         let active = state
             .read()
@@ -88,13 +168,16 @@ pub fn ChatHome() -> Element {
     } else {
         "chat-sidebar open"
     };
+    let active_conversation_id = snapshot
+        .active_conversation()
+        .map(|conversation| conversation.id.clone())
+        .unwrap_or_default();
 
     use_effect(move || {
-        // 读取信号建立响应式依赖，后续状态变化时重新执行自动滚动。
+        // 新内容到达时维持底部跟随；用户上滑后不抢回历史阅读位置。
         let _state_snapshot = state.read();
         spawn(async move {
-            let script = "const scroller = document.querySelector('.chat-message-scroll'); if (scroller) scroller.scrollTop = scroller.scrollHeight;";
-            if let Err(error) = dioxus::document::eval(script).await {
+            if let Err(error) = dioxus::document::eval(CHAT_SCROLL_SCRIPT).await {
                 tracing::debug!(%error, "Chat 消息区自动滚动失败");
             }
         });
@@ -118,7 +201,11 @@ pub fn ChatHome() -> Element {
                                 || modifiers.contains(Modifiers::META)) =>
                     {
                         event.prevent_default();
-                        if !state.read().is_busy() {
+                        let can_start = {
+                            let snapshot = state.read();
+                            !snapshot.is_preparation_busy() && !snapshot.status_loading()
+                        };
+                        if can_start {
                             new_conversation_from_ui(state);
                         }
                     }
@@ -156,7 +243,7 @@ pub fn ChatHome() -> Element {
                         class: "chat-conversation-new",
                         r#type: "button",
                         aria_label: "新建会话",
-                        disabled: snapshot.is_busy(),
+                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
                         onclick: move |_| new_conversation_from_ui(state),
                         Icon { name: IconName::Plus, size: 14 }
                         span { "新会话" }
@@ -173,11 +260,9 @@ pub fn ChatHome() -> Element {
                                     button {
                                         class: "chat-conversation-select",
                                         r#type: "button",
-                                        disabled: snapshot.is_busy(),
+                                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
                                         aria_current: if active { "page" } else { "false" },
-                                        onclick: move |_| {
-                                            state.with_mut(|value| value.select_conversation(&conversation_id));
-                                        },
+                                        onclick: move |_| select_conversation_from_ui(state, conversation_id.clone()),
                                         Icon { name: IconName::Bot, size: 14 }
                                         span { class: "chat-conversation-title", {conversation.title.clone()} }
                                     }
@@ -209,7 +294,9 @@ pub fn ChatHome() -> Element {
                     }
                 }
                 section { class: "chat-content",
-                    div { class: "chat-message-scroll",
+                    div {
+                        class: "chat-message-scroll",
+                        "data-conversation-id": active_conversation_id,
                         if let Some(conversation) = snapshot.active_conversation() {
                             if conversation.messages.is_empty() {
                                 EmptyConversation {}
@@ -692,7 +779,7 @@ fn ChatComposer(
             .active_conversation()
             .map(|conversation| conversation.id.as_str())
             .unwrap_or("no-conversation"),
-        snapshot.is_busy(),
+        snapshot.draft_revision(),
     );
 
     rsx! {
@@ -718,7 +805,7 @@ fn ChatComposer(
                         value: snapshot.draft().to_string(),
                         placeholder: format!("输入消息或指令（Shift + Enter 换行）· 当前模型: {model_name}"),
                         aria_label: "输入消息或指令",
-                        disabled: snapshot.is_busy(),
+                        disabled: snapshot.is_preparation_busy(),
                         oninput: move |event| state.with_mut(|value| value.set_draft(event.value())),
                         // LiveView 的事件经 WebSocket 传递，先在浏览器侧阻止 Enter 的默认换行。
                         "onkeydown": LIVEVIEW_ENTER_PREVENT_DEFAULT,
@@ -737,7 +824,16 @@ fn ChatComposer(
                     }
                     div { class: "chat-composer-footer",
                         ModelSelector { state, selected_model: selected_model.clone() }
-                        if snapshot.is_generating() {
+                        button {
+                            class: "chat-send-button",
+                            r#type: "button",
+                            aria_label: "发送",
+                            title: "发送",
+                            disabled: !can_send,
+                            onclick: move |_| on_send.call(()),
+                            Icon { name: IconName::Send, size: 14 }
+                        }
+                        if snapshot.is_active_conversation_generating() {
                             button {
                                 class: "chat-send-button chat-stop-button",
                                 r#type: "button",
@@ -745,16 +841,6 @@ fn ChatComposer(
                                 title: "取消等待或停止生成",
                                 onclick: move |_| stop_generation(state),
                                 Icon { name: IconName::Stop, size: 14 }
-                            }
-                        } else {
-                            button {
-                                class: "chat-send-button",
-                                r#type: "button",
-                                aria_label: "发送",
-                                title: "发送",
-                                disabled: !can_send,
-                                onclick: move |_| on_send.call(()),
-                                Icon { name: IconName::Send, size: 14 }
                             }
                         }
                     }
@@ -776,6 +862,10 @@ fn new_conversation_from_ui(mut state: Signal<ChatState>) {
             Err(error) => tracing::debug!(%error, "读取移动端视口宽度失败"),
         }
     });
+}
+
+fn select_conversation_from_ui(mut state: Signal<ChatState>, conversation_id: String) {
+    state.with_mut(|value| value.select_conversation(&conversation_id));
 }
 
 fn start_generation(mut state: Signal<ChatState>) {
@@ -924,7 +1014,9 @@ fn spawn_preparation(mut state: Signal<ChatState>, run_id: u64) {
 fn spawn_stream(mut state: Signal<ChatState>, plan: GenerationPlan) {
     let backend = consume_context::<BackendHandle>().0;
     let owner = consume_context::<ChatScope>().0;
-    let mut task = consume_context::<GenerationTask>().0;
+    let mut tasks = consume_context::<GenerationTask>().0;
+    let mut completed_tasks = tasks;
+    let task_id = plan.generation_id;
     let callback_plan = plan.clone();
     let handle = Runtime::current().spawn(owner, async move {
         let result = backend
@@ -936,17 +1028,30 @@ fn spawn_stream(mut state: Signal<ChatState>, plan: GenerationPlan) {
             )
             .await;
         state.with_mut(|value| value.complete_generation(&plan, result));
-        task.set(None);
+        completed_tasks.with_mut(|tasks| tasks.retain(|(id, _)| *id != task_id));
     });
-    task.set(Some(handle));
+    tasks.with_mut(|tasks| tasks.push((task_id, handle)));
 }
 
 fn stop_generation(mut state: Signal<ChatState>) {
-    // 先使编号失效，再销毁 future，保留已经收到的正文与思考。
-    state.with_mut(ChatState::interrupt_generation);
-    let mut task = consume_context::<GenerationTask>().0;
-    let handle = task.take();
-    if let Some(handle) = handle {
+    let generation_ids = state.with_mut(ChatState::interrupt_active_generations);
+    if generation_ids.is_empty() {
+        return;
+    }
+    let mut tasks = consume_context::<GenerationTask>().0;
+    let handles = tasks.with_mut(|tasks| {
+        let mut handles = Vec::with_capacity(generation_ids.len());
+        let mut index = 0;
+        while index < tasks.len() {
+            if generation_ids.contains(&tasks[index].0) {
+                handles.push(tasks.remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+        handles
+    });
+    for handle in handles {
         handle.cancel();
     }
 }

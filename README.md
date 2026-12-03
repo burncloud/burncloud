@@ -30,6 +30,8 @@ The process entry is `crates/interfaces/cli/src/main.rs`.
 - `crates/interfaces/server` builds the unified Axum application, while `crates/interfaces/client` contains the Dioxus client.
 - `crates/interfaces/service` preserves the existing service facade, and `crates/interfaces/tests` contains integration/E2E tests.
 
+Chat conversations are saved as plaintext JSON in the local data directory under `BurnCloud/chat-history.json` and restored at startup. The desktop client uses the current desktop user's data directory; LiveView uses the server process user's local data directory, so sessions served by the same LiveView process share that history file.
+
 `burncloud_server::create_app()` currently composes management routes, router internal endpoints, optional LiveView, and the data-plane router as a fallback service.
 
 ### Router behavior
@@ -73,6 +75,8 @@ Current defaults in source:
 |---|---|
 | `HOST` | `127.0.0.1` |
 | `PORT` | `3000` |
+| `BURNCLOUD_NODE_MODEL_SLOTS` | `3` |
+| `BURNCLOUD_LOCAL_ROUTE_MAX_CONCURRENCY` | `3` |
 
 Other configuration is environment-driven; use `.env.example` and current source as the reference rather than copying values from old docs.
 
@@ -86,7 +90,7 @@ Other configuration is environment-driven; use `.env.example` and current source
 
 Other unmatched data-plane requests enter `proxy_handler()` through the router fallback. For example, `POST /v1/chat/completions` reaches the data plane through this fallback rather than a dedicated Axum Chat handler registration.
 
-A request requires valid runtime configuration such as credentials/tokens and usable upstream Channel configuration.
+A request requires valid runtime configuration such as credentials/tokens and usable upstream Channel configuration. Newly deployed local models default to three inference slots. When every slot for a healthy local model is occupied, the router immediately returns HTTP 503 with `error.code=local_model_busy`; it does not queue the request. Existing environment-variable overrides remain available.
 
 ## Development and tests
 

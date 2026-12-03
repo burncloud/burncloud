@@ -546,6 +546,12 @@ where
         let error = serde_json::from_slice::<SseEnvelope>(&body)
             .ok()
             .and_then(|envelope| envelope.error);
+        if is_local_model_busy(status, error.as_ref()) {
+            return Err(failure(
+                ErrorKind::ExecutionFailed,
+                "当前本地模型繁忙，请稍后重试",
+            ));
+        }
         let is_scheduler_busy = is_scheduler_busy(status, error.as_ref());
         let retry_delay = is_scheduler_busy
             .then(|| {
@@ -933,6 +939,12 @@ fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<std
         date.duration_since(std::time::SystemTime::now())
             .unwrap_or(std::time::Duration::ZERO),
     )
+}
+
+// 本地推理槽位已满时应提示用户，而不是按路由器无可用通道策略自动重试。
+fn is_local_model_busy(status: reqwest::StatusCode, error: Option<&SseError>) -> bool {
+    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && error.is_some_and(|error| error.code.as_deref() == Some("local_model_busy"))
 }
 
 fn is_scheduler_busy(status: reqwest::StatusCode, error: Option<&SseError>) -> bool {

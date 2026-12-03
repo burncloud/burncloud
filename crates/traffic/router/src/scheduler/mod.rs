@@ -9,6 +9,7 @@
 
 mod combined;
 mod strict;
+pub(super) use strict::SelectionError;
 pub(crate) use strict::StrictPlan;
 #[cfg(test)]
 mod passthrough;

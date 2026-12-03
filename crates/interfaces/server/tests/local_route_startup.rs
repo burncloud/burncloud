@@ -588,7 +588,7 @@ async fn deployment_receipt_is_reprobed_before_mount_and_streams_keep_capacity()
     let fixture = Fixture::new().await;
     let model = ModelServer::new().await;
     let raw = deployment_result(&model.url, DEPLOYED).to_string();
-    let mut server = fixture.start_options(None, Some(&raw), None, "{}");
+    let mut server = fixture.start_options(None, Some(&raw), Some("1"), "{}");
     server.ready().await;
     server
         .wait_for_log("local route startup probe failed", 1)

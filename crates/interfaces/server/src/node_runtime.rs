@@ -37,6 +37,8 @@ use probe::{
 
 static RUNTIME_INSTALLS: OnceLock<RuntimeInstallRegistry> = OnceLock::new();
 
+const DEFAULT_NODE_MODEL_SLOTS: u32 = 3;
+
 #[derive(Debug, Default)]
 pub(crate) struct LlamaCppRuntimePreparer;
 
@@ -666,7 +668,7 @@ impl ModelUrlRuntimeAdapter for LlamaCppRuntimeAdapter {
 fn configured_node_slots() -> Result<u32, RuntimeAdapterError> {
     match std::env::var("BURNCLOUD_NODE_MODEL_SLOTS") {
         Ok(raw) => parse_node_slots(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_NODE_MODEL_SLOTS),
         Err(error) => Err(RuntimeAdapterError::PlanFailed(format!(
             "failed to read BURNCLOUD_NODE_MODEL_SLOTS: {error}"
         ))),

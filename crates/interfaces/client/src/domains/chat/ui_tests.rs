@@ -10,7 +10,10 @@ use dioxus::html::{
     HasFileData, HasFormData, HasMouseData, InteractionElementOffset, InteractionLocation,
     ModifiersInteraction, PointerInteraction,
 };
-use dioxus::prelude::VirtualDom;
+use dioxus::{
+    document::{Document, Eval, NoOpDocument},
+    prelude::VirtualDom,
+};
 use std::collections::BTreeMap;
 
 macro_rules! converters {
@@ -168,11 +171,25 @@ impl WriteMutations for Probe {
         value: &AttributeValue,
         id: ElementId,
     ) {
-        if let AttributeValue::Text(value) = value {
-            self.attributes
-                .entry(id.0)
-                .or_default()
-                .insert(name.into(), value.clone());
+        match value {
+            AttributeValue::Text(value) => {
+                self.attributes
+                    .entry(id.0)
+                    .or_default()
+                    .insert(name.into(), value.clone());
+            }
+            AttributeValue::Bool(true) => {
+                self.attributes
+                    .entry(id.0)
+                    .or_default()
+                    .insert(name.into(), "true".into());
+            }
+            AttributeValue::Bool(false) | AttributeValue::None => {
+                if let Some(attributes) = self.attributes.get_mut(&id.0) {
+                    attributes.remove(name);
+                }
+            }
+            _ => {}
         }
     }
     fn set_node_text(&mut self, value: &str, _: ElementId) {
@@ -192,9 +209,21 @@ impl WriteMutations for Probe {
     }
     fn push_root(&mut self, _: ElementId) {}
 }
+#[derive(Default)]
+struct TestDocument {
+    scripts: RefCell<Vec<String>>,
+}
+impl Document for TestDocument {
+    fn eval(&self, script: String) -> Eval {
+        self.scripts.borrow_mut().push(script);
+        NoOpDocument.eval(String::new())
+    }
+}
+
 struct Ui {
     dom: VirtualDom,
     probe: Probe,
+    document: Rc<TestDocument>,
 }
 impl Ui {
     fn new(backend: Rc<ControlledBackend>) -> Self {
@@ -209,12 +238,18 @@ impl Ui {
             .with_root_context(BackendHandle(backend));
         Self::mount(dom)
     }
-    fn mount(mut dom: VirtualDom) -> Self {
+    fn mount(dom: VirtualDom) -> Self {
         static CONVERTER: std::sync::Once = std::sync::Once::new();
         CONVERTER.call_once(|| html::set_event_converter(Box::new(TestConverter)));
+        let document = Rc::new(TestDocument::default());
+        let mut dom = dom.with_root_context(document.clone() as Rc<dyn Document>);
         let mut probe = Probe::default();
         dom.rebuild(&mut probe);
-        let mut result = Self { dom, probe };
+        let mut result = Self {
+            dom,
+            probe,
+            document,
+        };
         result.flush();
         result
     }
@@ -223,8 +258,7 @@ impl Ui {
             self.dom.render_immediate(&mut self.probe);
         }
     }
-    fn event<T: 'static>(&mut self, attribute: &str, value: &str, event: &str, data: T) {
-        let id = self.probe.find(attribute, value, event);
+    fn dispatch<T: 'static>(&mut self, id: ElementId, event: &str, data: T) {
         self.dom.runtime().handle_event(
             event,
             dioxus::core::Event::new(
@@ -237,16 +271,27 @@ impl Ui {
         );
         self.flush();
     }
+    fn event<T: 'static>(&mut self, attribute: &str, value: &str, event: &str, data: T) {
+        let id = self.probe.find(attribute, value, event);
+        self.dispatch(id, event, data);
+    }
+    fn click_by(&mut self, attribute: &str, value: &str) {
+        let id = self.probe.find(attribute, value, "click");
+        // 模拟浏览器对禁用按钮的原生行为，避免测试绕过真实点击门禁。
+        if self.probe.attributes[&id.0].contains_key("disabled") {
+            return;
+        }
+        self.dispatch(id, "click", html::MouseData::new(Click));
+    }
     fn click(&mut self, class: &str) {
-        self.event("class", class, "click", html::MouseData::new(Click));
+        self.click_by("class", class);
     }
     fn input(&mut self, label: &str, text: &str) {
-        self.event(
-            "aria-label",
-            label,
-            "input",
-            html::FormData::new(Input(text.into())),
-        );
+        let id = self.probe.find("aria-label", label, "input");
+        if self.probe.attributes[&id.0].contains_key("disabled") {
+            return;
+        }
+        self.dispatch(id, "input", html::FormData::new(Input(text.into())));
     }
     fn select(&mut self) {
         self.event(
@@ -320,6 +365,12 @@ async fn stopping_ui_generation_drops_future_and_ignores_late_callback() {
     ui.send();
     ui.click("chat-variant");
     assert!(!backend.generation_dropped.get());
+    ui.click("chat-conversation-new");
+    assert!(
+        !backend.generation_dropped.get(),
+        "切换会话不应丢弃生成任务"
+    );
+    ui.click_by("aria-current", "false");
     ui.click("chat-send-button chat-stop-button");
     assert!(backend.generation_dropped.get());
     ui.dom.in_runtime(|| {
@@ -332,6 +383,195 @@ async fn stopping_ui_generation_drops_future_and_ignores_late_callback() {
     ui.flush();
     assert!(!ui.probe.text.contains("不得追加的迟到内容"));
     assert!(ui.probe.text.contains("接口分段一接口分段二"));
+}
+
+#[tokio::test]
+async fn can_type_and_send_another_message_while_generation_is_pending() {
+    let backend = Rc::new(ControlledBackend {
+        hold_generation: true,
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.send();
+    ui.click("chat-variant");
+
+    let input = ui.probe.find("aria-label", "输入消息或指令", "input");
+    assert!(
+        !ui.probe.attributes[&input.0].contains_key("disabled"),
+        "生成过程中当前会话输入框应保持可用"
+    );
+    ui.input("输入消息或指令", "继续追问");
+    ui.click("chat-send-button");
+
+    assert_eq!(
+        backend
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| *call == "generate")
+            .count(),
+        2,
+        "生成期间发送应启动新的回复"
+    );
+    assert!(!backend.generation_dropped.get(), "新发送不应取消已有回复");
+}
+
+#[tokio::test]
+async fn can_send_from_another_conversation_while_generation_is_pending() {
+    let backend = Rc::new(ControlledBackend {
+        hold_generation: true,
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.send();
+    ui.click("chat-variant");
+    ui.click("chat-conversation-new");
+
+    let input = ui.probe.find("aria-label", "输入消息或指令", "input");
+    assert!(
+        !ui.probe.attributes[&input.0].contains_key("disabled"),
+        "其他会话的输入框不应被后台生成禁用"
+    );
+    ui.input("输入消息或指令", "另一个会话的问题");
+    ui.click("chat-send-button");
+
+    assert_eq!(
+        backend
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| *call == "generate")
+            .count(),
+        2,
+        "其他会话发送应启动自己的回复"
+    );
+    assert!(
+        !backend.generation_dropped.get(),
+        "切换会话后发送不应取消旧回复"
+    );
+}
+
+#[tokio::test]
+async fn new_conversation_can_be_opened_while_generation_is_pending() {
+    let backend = Rc::new(ControlledBackend {
+        hold_generation: true,
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.send();
+    ui.click("chat-variant");
+
+    assert!(backend.calls.borrow().iter().any(|call| call == "generate"));
+    assert!(!backend.generation_dropped.get());
+    let conversation_count = |ui: &Ui| {
+        ui.probe
+            .attributes
+            .values()
+            .filter(|attributes| {
+                attributes
+                    .get("class")
+                    .is_some_and(|class| class == "chat-conversation-select")
+            })
+            .count()
+    };
+    assert_eq!(conversation_count(&ui), 1);
+    ui.click("chat-conversation-new");
+
+    assert!(!backend.generation_dropped.get(), "新建会话不应中断旧回答");
+    assert_eq!(
+        conversation_count(&ui),
+        2,
+        "等待回答时应允许切换到新会话，而不是把整个侧栏锁住"
+    );
+    ui.dom.in_runtime(|| {
+        backend
+            .generation_callback
+            .borrow_mut()
+            .as_mut()
+            .expect("生成回调")(GenerationEvent::Content("切换期间追加的内容".into()))
+    });
+    ui.flush();
+    assert!(!ui.probe.text.contains("切换期间追加的内容"));
+    ui.click_by("aria-current", "false");
+    assert!(
+        ui.probe.text.contains("切换期间追加的内容"),
+        "切回原会话后应能看到后台继续生成的内容"
+    );
+}
+
+#[tokio::test]
+async fn selecting_another_conversation_preserves_pending_generation() {
+    let backend = Rc::new(ControlledBackend {
+        hold_generation: true,
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.click("chat-conversation-new");
+    ui.send();
+    ui.click("chat-variant");
+
+    assert!(backend.calls.borrow().iter().any(|call| call == "generate"));
+    assert!(!backend.generation_dropped.get());
+    let previous_conversation = ui.probe.find("aria-current", "false", "click");
+    ui.click_by("aria-current", "false");
+
+    assert!(
+        !backend.generation_dropped.get(),
+        "切换已有会话不应中断旧回答"
+    );
+    assert_eq!(
+        ui.probe.attributes[&previous_conversation.0].get("aria-current"),
+        Some(&"page".to_string())
+    );
+    ui.dom.in_runtime(|| {
+        backend
+            .generation_callback
+            .borrow_mut()
+            .as_mut()
+            .expect("生成回调")(GenerationEvent::Content("切换期间续写的内容".into()))
+    });
+    ui.flush();
+    ui.click_by("aria-current", "false");
+    assert!(
+        ui.probe.text.contains("切换期间续写的内容"),
+        "后台生成事件应写回发起请求的会话"
+    );
+}
+
+#[tokio::test]
+async fn chat_autoscroll_preserves_history_position_during_streaming() {
+    let backend = Rc::new(ControlledBackend {
+        hold_generation: true,
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.send();
+    ui.click("chat-variant");
+
+    assert!(backend.calls.borrow().iter().any(|call| call == "generate"));
+    assert!(!backend.generation_dropped.get());
+    let script = ui
+        .document
+        .scripts
+        .borrow()
+        .iter()
+        .find(|script| script.contains(".chat-message-scroll"))
+        .cloned()
+        .expect("聊天页面应注册滚动处理脚本");
+    assert!(
+        script.contains("scrollHeight - scroller.scrollTop - scroller.clientHeight")
+            && script.contains("<= 80")
+            && script.contains("scroller.addEventListener('scroll'")
+            && script.contains("dataset.followingBottom")
+            && script.contains("dataset.conversationId")
+            && script.contains("dataset.scrollConversationId"),
+        "流式刷新只能在用户仍靠近底部时自动滚动，脚本为：{script}"
+    );
 }
 
 #[tokio::test]
