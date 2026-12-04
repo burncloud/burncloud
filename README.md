@@ -49,6 +49,14 @@ For the progressive user-action → End-to-End Flow → ICFG → Source view, us
 
 ### Build
 
+On Windows, the first build and run also checks for MSVC and the Windows SDK:
+
+```powershell
+.\scripts\run.ps1 server
+```
+
+On Linux and macOS:
+
 ```bash
 git clone https://github.com/burncloud/burncloud.git
 cd burncloud
@@ -58,16 +66,24 @@ cargo build
 
 ### Run
 
+```powershell
+# Windows PowerShell: checks MSVC/Windows SDK, installs missing Build Tools, then runs Cargo
+.\scripts\run.ps1 server
+.\scripts\run.ps1 router
+.\scripts\run.ps1 client
+```
+
 ```bash
-# Unified server path
+# Linux and macOS
 cargo run -- server
-
-# Current code routes `router` through the same run_async_server() path
 cargo run -- router
-
-# Desktop client on Windows; non-Windows prints server guidance
 cargo run -- client
 ```
+
+On Windows, use `scripts/run.ps1` for the first run so it can prepare the MSVC and Windows SDK
+environment before starting Cargo. Visual Studio installation may request administrator approval.
+The script does not replace the system `cargo` command; direct `cargo run` still requires the
+toolchain to be installed already.
 
 Current defaults in source:
 
