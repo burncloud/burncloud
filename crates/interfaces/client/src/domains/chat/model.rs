@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 /// 字节与 GiB 的展示换算基数。
 pub(super) const GIB: u64 = 1024 * 1024 * 1024;
+const KIB: u64 = 1024;
 
 /// 模型身份与显示名称分离，更新时间采用可排序的 ISO 日期或时间。
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +90,23 @@ impl ModelVariant {
 }
 /// 只在展示边界转换单位。
 pub(super) fn gib(bytes: u64) -> String {
-    format!("{}", bytes as f64 / GIB as f64)
+    format!("{:.2}", bytes as f64 / GIB as f64)
+}
+
+/// 将下载字节数转换为适合界面阅读的二进制单位，并保留两位小数。
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= KIB as f64 && unit < UNITS.len() - 1 {
+        value /= KIB as f64;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
 }
 /// 未知资源使用明确的文字，而非零或充足。
 pub(super) fn resource_label(bytes: Option<u64>) -> String {

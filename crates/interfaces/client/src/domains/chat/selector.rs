@@ -66,6 +66,15 @@ fn visible_models<'a>(
     visible
 }
 
+fn display_capacity(value: &str) -> String {
+    value
+        .strip_suffix('G')
+        .and_then(|number| number.trim().parse::<f64>().ok())
+        .filter(|number| number.is_finite())
+        .map(|number| format!("{number:.2}G"))
+        .unwrap_or_else(|| value.to_owned())
+}
+
 const SEARCH_KEYS: &str = "if(event.key==='ArrowDown'){event.preventDefault();document.querySelector('#chat-model-results [role=option]')?.focus();}if(event.key==='Enter'&&!event.isComposing){event.preventDefault();document.querySelector('#chat-model-results [role=option]')?.click();}";
 const OPTION_KEYS: &str = "if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();const options=Array.from(this.querySelectorAll('[role=option]'));const i=options.indexOf(document.activeElement);options[(i+(event.key==='ArrowDown'?1:-1)+options.length)%options.length]?.focus();}";
 
@@ -295,15 +304,15 @@ pub(super) fn CatalogPicker(
                                 if let Some(hardware) = &model.hardware {
                                     span { class: "chat-model-hardware",
                                         span { "最低" }
-                                        span { "显存 {hardware.vram_min}" }
-                                        span { "内存 {hardware.ram_min}" }
-                                        span { "磁盘 {hardware.disk_min}" }
+                                        span { "显存 {display_capacity(&hardware.vram_min)}" }
+                                        span { "内存 {display_capacity(&hardware.ram_min)}" }
+                                        span { "磁盘 {display_capacity(&hardware.disk_min)}" }
                                     }
                                     span { class: "chat-model-hardware",
                                         span { "推荐" }
-                                        span { "显存 {hardware.vram_recommended}" }
-                                        span { "内存 {hardware.ram_recommended}" }
-                                        span { "磁盘 {hardware.disk_recommended}" }
+                                        span { "显存 {display_capacity(&hardware.vram_recommended)}" }
+                                        span { "内存 {display_capacity(&hardware.ram_recommended)}" }
+                                        span { "磁盘 {display_capacity(&hardware.disk_recommended)}" }
                                     }
                                 }
                             }

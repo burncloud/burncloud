@@ -80,6 +80,13 @@ fn downloadable_variant() -> ModelVariant {
     }
 }
 
+#[test]
+fn display_capacity_rounds_raw_gib_values_to_two_decimals() {
+    assert_eq!(display_capacity("6G"), "6.00G");
+    assert_eq!(display_capacity("12.345G"), "12.35G");
+    assert_eq!(display_capacity("未知"), "未知");
+}
+
 fn downloadable_picker() -> PickerState {
     let mut version = version("modelscope", "master");
     version.variants.push(downloadable_variant());

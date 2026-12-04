@@ -2,12 +2,23 @@ use super::{
     backend::{ChatBackend, LocalBackend, LOCAL_DIGEST as DEMO_DIGEST, SIMULATED_REPLY_SEGMENTS},
     catalog::{CatalogSelection, CatalogVersion, VersionStatus},
     model::{
-        ChatError, ChatModel, ErrorKind, GenerationEvent, Gpu, Hardware as DemoHardware,
-        HardwareEvent, MessageRole, ModelResolution, ModelVariant, Operation,
-        Platform as DemoPlatform, PreparationEvent, PreparationStage, PreparedModel, GIB,
+        format_bytes, gib, resource_label, ChatError, ChatModel, ErrorKind, GenerationEvent, Gpu,
+        Hardware as DemoHardware, HardwareEvent, MessageRole, ModelResolution, ModelVariant,
+        Operation, Platform as DemoPlatform, PreparationEvent, PreparationStage, PreparedModel,
+        GIB,
     },
     state::{ChatAction, ChatState, GenerationPlan, ReasoningEffort},
 };
+
+#[test]
+fn resource_display_rounds_and_formats_download_sizes() {
+    let bytes = 15 * GIB + 299 * GIB / 1_000;
+
+    assert_eq!(gib(bytes), "15.30");
+    assert_eq!(resource_label(Some(bytes)), "15.30 GiB");
+    assert_eq!(format_bytes(12 * 1024 * 1024 + 512 * 1024), "12.50 MiB");
+    assert_eq!(format_bytes(512), "512 B");
+}
 use std::{
     future::Future,
     pin::pin,
@@ -426,7 +437,7 @@ fn resources_match_at_the_boundary_and_report_each_shortfall() {
         assert!(!variant.fits(&insufficient));
         let reason = variant.shortfall(&insufficient);
         assert!(reason.contains(resource));
-        assert!(reason.contains("差 1 GiB"));
+        assert!(reason.contains("差 1.00 GiB"));
     }
     let mut state = chat();
     assert!(select(&mut state, model.id()));
@@ -471,12 +482,12 @@ fn insufficient_hardware_stops_and_restores_the_pending_message() {
     assert_eq!(preparation.stage, PreparationStage::Failed);
     let error = &preparation.error.as_ref().expect("不足原因").reason;
     for field in [
-        "内存要求 96 GiB",
-        "差 72 GiB",
-        "显存要求 48 GiB",
-        "差 40 GiB",
-        "磁盘要求 256 GiB",
-        "差 128 GiB",
+        "内存要求 96.00 GiB",
+        "差 72.00 GiB",
+        "显存要求 48.00 GiB",
+        "差 40.00 GiB",
+        "磁盘要求 256.00 GiB",
+        "差 128.00 GiB",
     ] {
         assert!(error.contains(field), "{error}");
     }
