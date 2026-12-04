@@ -1666,14 +1666,14 @@ table.supplier-earnings-table > thead > tr > th:nth-child(6), table.supplier-ear
 .chat-message-body { display: flex; min-width: 0; max-width: 78%; flex-direction: column; align-items: flex-start; gap: 8px; }
 .chat-message.user .chat-message-body { max-width: 85%; align-items: flex-end; }
 .chat-message-avatar { display: grid; width: 32px; height: 32px; flex: 0 0 32px; place-items: center; margin-top: 1px; border-radius: 11px; }
-.assistant-avatar { color: #fff; background: #09090b; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.assistant-avatar { height: 28px; margin-top: 0; color: #fff; background: transparent; box-shadow: none; }
 .user-avatar { color: #374151; border: 1px solid #e5e7eb; background: #f3f4f6; }
-.chat-bubble { max-width: 100%; padding: 12px 16px; border-radius: 16px; font-size: 13px; line-height: 1.625; }
-.user-bubble { color: #fff; background: #09090b; font-weight: 600; border-top-right-radius: 4px; }
-.assistant-bubble { color: #111827; border: 1px solid #e5e7eb; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.02); border-top-left-radius: 4px; }
+.chat-bubble { max-width: 100%; padding: 12px 16px; border-radius: 16px; font-family: var(--sans); font-size: 13px; font-weight: 400; line-height: 1.625; }
+.user-bubble { color: #111827; background: #f3f4f6; border-top-right-radius: 4px; }
+.assistant-bubble { color: #111827; border: 0; background: transparent; box-shadow: none; }
 .chat-message-content { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--sans); }
 .chat-thinking { width: 100%; overflow: hidden; border: 1px solid rgba(229,231,235,.8); border-radius: 11px; background: rgba(249,250,251,.7); }
-.chat-thinking-toggle { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border: 0; color: #6b7280; background: transparent; font: 500 11px/14.6667px var(--mono); cursor: pointer; }
+.chat-thinking-toggle { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border: 0; color: #6b7280; background: transparent; font: 500 11px/14px var(--mono); cursor: pointer; }
 .chat-thinking-toggle:hover { color: #111827; }
 .chat-thinking-toggle > svg { flex: 0 0 auto; color: #9ca3af; transition: transform .15s ease; }
 .chat-thinking-toggle[aria-expanded="true"] > svg { transform: rotate(180deg); }
