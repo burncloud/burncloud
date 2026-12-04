@@ -28,7 +28,7 @@ const LLAMA_CPP: &str = "llama.cpp";
 /// 构建服务端模型解析接口。
 ///
 /// 该路由在一次请求内完成外部模型仓库文件发现、服务端资源配置合并、硬件检测和兼容 Variant 过滤。
-/// 前端必须提交当前选中的仓库模型、来源和修订号；工件元数据来自上游，资源门槛优先使用匹配的内置清单配置。
+/// 前端必须提交当前选中的仓库模型、来源和修订号；工件元数据来自上游，预置模型使用列表中的最低配置。
 pub(super) fn routes() -> Router<AppState> {
     Router::new().route("/api/node/models/resolve", post(resolve_model))
 }
@@ -452,6 +452,7 @@ async fn discover_manifest(
 ///
 /// # Notes
 /// 仓库页面地址不会作为工件地址；缺少有效 SHA-256 或正文件大小的文件会被排除。
+/// 预置模型按列表中的最低配置筛选，RAM 与磁盘门槛仍不低于实际工件大小。
 pub(crate) async fn discover_manifest_at(
     client: &Client,
     source: ModelSource,
@@ -478,14 +479,17 @@ pub(crate) async fn discover_manifest_at(
     let mut manifest = ModelManifest {
         model_name: model.to_owned(),
         description: format!(
-            "从 {} 仓库实时发现的 GGUF 工件；资源门槛优先使用匹配的服务端内置配置，未配置的量化版本按工件大小保守估算。",
+            "从 {} 仓库实时发现的 GGUF 工件；预置模型使用列表中的最低配置，非预置模型使用内置配置或工件大小估算。",
             source.label()
         ),
         supported_backends: vec![LLAMA_CPP.into()],
         version: revision.to_owned(),
         variants,
     };
-    apply_builtin_resource_config(&mut manifest)?;
+    // 预置列表是最低配置的来源，叠加旧清单会让展示门槛与实际筛选不一致。
+    if preset.is_none() {
+        apply_builtin_resource_config(&mut manifest)?;
+    }
     apply_preset_hardware_requirements(&mut manifest, preset)?;
     Ok((manifest, sizes))
 }
@@ -818,7 +822,9 @@ pub(crate) fn recorded_variant(
         version: revision.to_owned(),
         variants: vec![variant],
     };
-    apply_builtin_resource_config(&mut manifest)?;
+    if preset.is_none() {
+        apply_builtin_resource_config(&mut manifest)?;
+    }
     apply_preset_hardware_requirements(&mut manifest, preset)?;
     Ok(manifest.variants.pop())
 }

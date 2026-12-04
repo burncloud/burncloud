@@ -7,8 +7,9 @@
 
 use super::*;
 use axum::{routing::any, Router};
+use burncloud_node_runtime::{AcceleratorKind, AcceleratorProfile, HardwareProfile};
 use burncloud_supply_model::{
-    load_default_manifests, LocalModelUnsupportedReason, ModelManifest, Variant,
+    load_default_manifests, LocalModelUnsupportedReason, ModelManifest, RealModelResolver, Variant,
 };
 use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -325,6 +326,74 @@ async fn modelscope_discovery_filters_invalid_artifacts_and_builds_direct_urls()
 }
 
 #[tokio::test]
+async fn preset_discovery_filters_by_minimum_configuration_and_actual_file_size() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let preset = crate::model_selection::presets::find("qwen3-8b")
+        .expect("预置目录有效")
+        .expect("Qwen 预置存在");
+    let body = json!({
+        "Code": 200,
+        "Data": {
+            "Files": [
+                {"Path":"Qwen3-8B-Q4_K_M.gguf", "Size":5 * GIB, "Sha256":"a".repeat(64), "Type":"blob"},
+                {"Path":"Qwen3-8B-F16.gguf", "Size":20 * GIB, "Sha256":"b".repeat(64), "Type":"blob"}
+            ]
+        }
+    });
+    let (base, task) = mock_repository(StatusCode::OK, body.to_string()).await;
+    let discovered = discover_manifest_at(
+        &Client::new(),
+        ModelSource::ModelScope,
+        &base,
+        "Qwen/Qwen3-8B-GGUF",
+        "master",
+        Some(preset),
+    )
+    .await;
+    task.abort();
+    let (manifest, sizes) = discovered.expect("预置模型发现成功");
+    assert_eq!(sizes[0].1, 5 * GIB);
+    assert_eq!(manifest.variants[0].min_ram_bytes, 12 * GIB);
+    assert_eq!(manifest.variants[0].min_vram_bytes, 6 * GIB);
+    assert_eq!(manifest.variants[0].disk_size_bytes, 6 * GIB);
+    assert_eq!(manifest.variants[1].min_ram_bytes, 20 * GIB);
+    assert_eq!(manifest.variants[1].disk_size_bytes, 20 * GIB);
+
+    let resolver = RealModelResolver::new(vec![manifest]).expect("候选清单有效");
+    for (memory_bytes, vram_bytes, disk_available_bytes, supported) in [
+        (16_419_332_096, 8_585_740_288, 210 * GIB, true),
+        (12 * GIB, 6 * GIB, 6 * GIB, true),
+        (12 * GIB - 1, 6 * GIB, 6 * GIB, false),
+        (12 * GIB, 6 * GIB - 1, 6 * GIB, false),
+        (12 * GIB, 6 * GIB, 6 * GIB - 1, false),
+    ] {
+        let hardware = HardwareProfile {
+            cpu: "测试处理器".into(),
+            memory_bytes,
+            disk_available_bytes,
+            accelerators: vec![AcceleratorProfile {
+                kind: AcceleratorKind::Nvidia,
+                name: "测试显卡".into(),
+                memory_bytes: Some(vram_bytes),
+            }],
+        };
+        let outcome = resolver
+            .resolve_with_capabilities("Qwen/Qwen3-8B-GGUF", &hardware, &[LLAMA_CPP.into()])
+            .expect("硬件筛选成功");
+        match outcome {
+            CandidateResolutionOutcome::Candidates(candidates) => {
+                assert!(supported, "未达到最低配置时不能放行：{hardware:?}");
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].variant_id, "Qwen3-8B-Q4_K_M.gguf");
+            }
+            CandidateResolutionOutcome::Unsupported(_) => {
+                assert!(!supported, "达到最低配置时不能被旧门槛拦截：{hardware:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn huggingface_discovery_requires_lfs_sha_size_and_direct_resolve_url() {
     let hash = "B".repeat(64);
     let body = json!([
@@ -600,8 +669,19 @@ fn local_fallback_only_keeps_complete_verified_records_and_merged_requirements()
     assert_eq!(variant.artifact_uri, uri);
     assert_eq!(variant.checksum, checksum);
     assert_eq!(variant.min_vram_bytes, 6 * GIB);
-    assert_eq!(variant.min_ram_bytes, 16 * GIB);
+    assert_eq!(variant.min_ram_bytes, 12 * GIB);
     assert_eq!(variant.disk_size_bytes, 6 * GIB);
+
+    let non_preset = local_fallback_manifest(
+        ModelSource::ModelScope,
+        model,
+        revision,
+        None,
+        &[verified()],
+    )
+    .expect("非预置路径兼容")
+    .expect("非预置本地记录有效");
+    assert_eq!(non_preset.variants[0].min_ram_bytes, 16 * GIB);
 
     let empty =
         local_fallback_manifest(ModelSource::ModelScope, model, revision, Some(preset), &[])
