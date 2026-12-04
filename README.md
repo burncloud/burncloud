@@ -32,6 +32,8 @@ The process entry is `crates/interfaces/cli/src/main.rs`.
 
 Chat conversations are saved as plaintext JSON in the local data directory under `BurnCloud/chat-history.json` and restored at startup. The desktop client uses the current desktop user's data directory; LiveView uses the server process user's local data directory, so sessions served by the same LiveView process share that history file.
 
+Preset model compatibility uses the minimum RAM, VRAM, and disk requirements shown in the model list. Recommended requirements and legacy built-in budgets do not raise those preset thresholds. RAM and disk requirements remain at least the actual model file size. Online discovery and reuse of verified local files follow the same rule; non-preset models retain their existing resource budgets.
+
 `burncloud_server::create_app()` currently composes management routes, router internal endpoints, optional LiveView, and the data-plane router as a fallback service.
 
 ### Router behavior
