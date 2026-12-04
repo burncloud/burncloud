@@ -5,6 +5,7 @@
 !/.github/
 !/crates/
 !/deploy/
+!/scripts/
 !/src/
 
 !/AGENTS.md
@@ -20,6 +21,7 @@
 !/.github/**
 !/crates/**
 !/deploy/**
+!/scripts/**
 !/src/**
 
 # Rust build artifacts
