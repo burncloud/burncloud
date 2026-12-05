@@ -1164,7 +1164,22 @@ async fn catalog_survives_restart_and_matches_current_remote_artifact() {
     let db = burncloud_database::create_database_with_url(&url)
         .await
         .expect("建库");
-    db.execute_query_with_params("INSERT INTO sys_downloads (gid, uris, status, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256, final_path, total_length, completed_length) VALUES ('test', '[]', 'succeeded', 'org/repo', 'huggingface', 'main', 'model-Q4_K_M.gguf', 'https://huggingface.co/org/repo/resolve/main/model-Q4_K_M.gguf', ?, ?, ?, 3, 3)", vec![digest.into(), digest.into(), path.to_string_lossy().into_owned()]).await.expect("写入校验凭据");
+    db.execute_query_with_params(
+        "INSERT INTO sys_downloads (url, status, download_dir, filename, retry_count, model, \
+         source, revision, variant_id, artifact_uri, checksum, actual_sha256, final_path, \
+         total_length, completed_length) VALUES \
+         ('https://huggingface.co/org/repo/resolve/main/model-Q4_K_M.gguf', 'succeeded', \
+         'models', 'model-Q4_K_M.gguf', 0, 'org/repo', 'huggingface', 'main', \
+         'model-Q4_K_M.gguf', \
+         'https://huggingface.co/org/repo/resolve/main/model-Q4_K_M.gguf', ?, ?, ?, 3, 3)",
+        vec![
+            digest.into(),
+            digest.into(),
+            path.to_string_lossy().into_owned(),
+        ],
+    )
+    .await
+    .expect("写入校验凭据");
     drop(db);
     let db = Arc::new(
         burncloud_database::create_database_with_url(&url)
@@ -1179,8 +1194,8 @@ async fn catalog_survives_restart_and_matches_current_remote_artifact() {
     let query = "/api/models/status?model=org/repo&source=huggingface&revision=main";
     for (update, expected) in [
         ("", "downloaded"),
-        ("UPDATE sys_downloads SET status='active'", "downloading"),
-        ("UPDATE sys_downloads SET status='completed'", "verifying"),
+        ("UPDATE sys_downloads SET status='downloading'", "downloading"),
+        ("UPDATE sys_downloads SET status='verifying'", "verifying"),
         ("UPDATE sys_downloads SET status='succeeded', actual_sha256=NULL", "failed"),
         ("UPDATE sys_downloads SET actual_sha256=checksum, final_path='nonexistent-file'", "failed"),
         ("UPDATE sys_downloads SET checksum='sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "not_downloaded"),

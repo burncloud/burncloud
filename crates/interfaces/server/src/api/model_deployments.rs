@@ -493,7 +493,7 @@ async fn run_deployment(
     )?;
     let directory = storage_directory(&current.command);
     let handle = manager
-        .start_download(&uri, &directory)
+        .start_download(&uri, &directory, true)
         .await
         .map_err(|error| error.to_string())?;
     manager

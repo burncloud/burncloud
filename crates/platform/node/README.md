@@ -28,7 +28,8 @@ The Node runtime must not create a second HTTP server, listener, or ModelRouter.
 
 调用 `ArtifactPreparation::prepare(url: Url, expected_digest: Digest)` 下载并校验工件。
 摘要不匹配返回空路径的 `Failed` 回执；不支持的来源、下载器启动、下载及文件读写 / 删除失败返回
-`ArtifactPrepareError::PrepareFailed`。`ArtifactSource::parse` 接受 `&str`，只允许契约列出的 HTTP(S) 来源主机名。
+`ArtifactPrepareError::PrepareFailed`。摘要校验结果持久化失败或发生重大下载器关闭错误时同样返回
+`PrepareFailed`。`ArtifactSource::parse` 接受 `&str`，只允许契约列出的 HTTP(S) 来源主机名。
 
 ## 按代次停止本机模型
 

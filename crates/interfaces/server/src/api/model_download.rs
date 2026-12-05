@@ -207,7 +207,7 @@ async fn create_download_task(
     };
 
     let handle = match manager
-        .start_download(&request.artifact_uri, &request.storage_directory)
+        .start_download(&request.artifact_uri, &request.storage_directory, true)
         .await
     {
         Ok(handle) => handle,
@@ -677,7 +677,7 @@ fn task_error_from_download(error: &DownloadError) -> TaskError {
         DownloadError::Failed(message) if !message.is_empty() => {
             ("download_failed", message.clone())
         }
-        DownloadError::Aria2(_)
+        DownloadError::Executor(_)
         | DownloadError::Transport(_)
         | DownloadError::Io(_)
         | DownloadError::Failed(_) => ("download_failed", "模型文件下载失败".to_string()),

@@ -44,8 +44,8 @@ pub trait ArtifactPreparation: Send + Sync {
     /// # 注意
     ///
     /// 实现必须拒绝不支持的来源，并且不能把未通过摘要校验的路径作为成功回执返回。
-    /// 只有来源拒绝、管理器启动、下载或文件读写 / 删除失败返回 `PrepareFailed`；
-    /// 摘要不匹配返回空路径的 `Failed` 回执。
+    /// 来源拒绝、管理器启动、下载、文件读写 / 删除、摘要结果持久化失败或重大关闭失败
+    /// 返回 `PrepareFailed`；摘要不匹配返回空路径的 `Failed` 回执。
     async fn prepare(
         &self,
         url: Url,
@@ -120,8 +120,8 @@ impl ArtifactPreparer {
     ///
     /// 只接受受支持主机名的 HTTP(S) URL。摘要不匹配时最多重新下载并校验一次；
     /// 两次校验均失败会返回 `Failed` 回执而不是未校验路径。来源拒绝、管理器启动、
-    /// 下载及文件读写 / 删除失败返回 `PrepareFailed`；内部摘要持久化或管理器关闭失败
-    /// 时会清理本地文件并返回空路径的 `Failed` 回执。
+    /// 下载、文件读写 / 删除、摘要结果持久化失败或重大管理器关闭失败返回
+    /// `PrepareFailed`。
     pub async fn prepare(
         &self,
         url: Url,
@@ -144,35 +144,7 @@ impl ArtifactPreparer {
         drop(manager);
         let release_result = self.release_manager().await;
 
-        match (result, release_result) {
-            (Err(prepare_error), Err(shutdown_error)) => {
-                tracing::error!(
-                    prepare_error = "prepare_failed",
-                    shutdown_error = ?shutdown_error,
-                    "工件准备与下载管理器关闭均失败，保留准备错误"
-                );
-                Err(prepare_error)
-            }
-            (Err(prepare_error), Ok(())) => Err(prepare_error),
-            (Ok(artifact), Err(shutdown_error)) => {
-                tracing::error!(error = ?shutdown_error, "工件准备成功但下载管理器关闭失败");
-                if artifact.is_verified() {
-                    let path = artifact.local_path();
-                    match tokio::fs::remove_file(path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            tracing::error!(error = ?error, "关闭失败后删除已准备工件失败");
-                            return Err(ArtifactPrepareError::PrepareFailed(error.to_string()));
-                        }
-                    }
-                    self.build_receipt(PathBuf::new(), false)
-                } else {
-                    Ok(artifact)
-                }
-            }
-            (Ok(artifact), Ok(())) => Ok(artifact),
-        }
+        resolve_prepare_and_release(result, release_result)
     }
 
     async fn acquire_manager(&self) -> Result<Arc<DownloadManager>, ArtifactPrepareError> {
@@ -462,14 +434,9 @@ impl ArtifactPreparer {
                 )
                 .await
             {
-                tracing::error!(
-                    task_id = first_handle.task_id,
-                    error = ?error,
-                    "摘要匹配但持久化结果失败，删除工件并返回失败回执"
-                );
-                self.remove_downloaded_file(first_handle.task_id, &first_path)
-                    .await?;
-                return self.build_receipt(PathBuf::new(), false);
+                return Err(self
+                    .cleanup_after_persistence_failure(first_handle.task_id, &first_path, error)
+                    .await);
             }
             return self.build_receipt(first_path, true);
         }
@@ -483,11 +450,9 @@ impl ArtifactPreparer {
             )
             .await
         {
-            tracing::error!(
-                task_id = first_handle.task_id,
-                error = ?error,
-                "摘要不匹配后持久化失败状态失败，仍按契约清理并重试"
-            );
+            return Err(self
+                .cleanup_after_persistence_failure(first_handle.task_id, &first_path, error)
+                .await);
         }
         self.remove_downloaded_file(first_handle.task_id, &first_path)
             .await?;
@@ -521,14 +486,9 @@ impl ArtifactPreparer {
                 )
                 .await
             {
-                tracing::error!(
-                    task_id = retry_handle.task_id,
-                    error = ?error,
-                    "复验摘要匹配但持久化结果失败，删除工件并返回失败回执"
-                );
-                self.remove_downloaded_file(retry_handle.task_id, &retry_path)
-                    .await?;
-                return self.build_receipt(PathBuf::new(), false);
+                return Err(self
+                    .cleanup_after_persistence_failure(retry_handle.task_id, &retry_path, error)
+                    .await);
             }
             return self.build_receipt(retry_path, true);
         }
@@ -542,11 +502,9 @@ impl ArtifactPreparer {
             )
             .await
         {
-            tracing::error!(
-                task_id = retry_handle.task_id,
-                error = ?error,
-                "复验摘要不匹配后持久化失败状态失败，仍按契约返回失败回执"
-            );
+            return Err(self
+                .cleanup_after_persistence_failure(retry_handle.task_id, &retry_path, error)
+                .await);
         }
         self.remove_downloaded_file(retry_handle.task_id, &retry_path)
             .await?;
@@ -565,6 +523,20 @@ impl ArtifactPreparer {
                 tracing::error!(task_id, error = ?error, "删除不可交付的工件文件失败");
                 Err(ArtifactPrepareError::PrepareFailed(error.to_string()))
             }
+        }
+    }
+
+    async fn cleanup_after_persistence_failure(
+        &self,
+        task_id: i64,
+        path: &Path,
+        persistence_error: ArtifactPrepareError,
+    ) -> ArtifactPrepareError {
+        match self.remove_downloaded_file(task_id, path).await {
+            Ok(()) => persistence_error,
+            Err(cleanup_error) => ArtifactPrepareError::PrepareFailed(format!(
+                "{persistence_error}; failed to remove artifact after verification persistence failure: {cleanup_error}"
+            )),
         }
     }
 
@@ -731,6 +703,28 @@ fn download_error_category(error: &DownloadError) -> &'static str {
     }
 }
 
+fn resolve_prepare_and_release(
+    prepare_result: Result<PreparedArtifact, ArtifactPrepareError>,
+    release_result: Result<(), ArtifactPrepareError>,
+) -> Result<PreparedArtifact, ArtifactPrepareError> {
+    match (prepare_result, release_result) {
+        (Err(prepare_error), Err(shutdown_error)) => {
+            tracing::error!(
+                prepare_error = "prepare_failed",
+                shutdown_error = ?shutdown_error,
+                "工件准备与下载管理器关闭均失败，保留准备错误"
+            );
+            Err(prepare_error)
+        }
+        (Err(prepare_error), Ok(())) => Err(prepare_error),
+        (Ok(_artifact), Err(shutdown_error)) => {
+            tracing::error!(error = ?shutdown_error, "工件准备成功但下载管理器关闭失败");
+            Err(shutdown_error)
+        }
+        (Ok(artifact), Ok(())) => Ok(artifact),
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/artifact_preparer_lifecycle.rs"]
 mod lifecycle_tests;
@@ -746,6 +740,10 @@ mod digest_tests;
 #[cfg(test)]
 #[path = "../../tests/support/artifact_preparer_prepare.rs"]
 mod prepare_tests;
+
+#[cfg(test)]
+#[path = "../../tests/support/artifact_preparer_error_handling.rs"]
+mod error_handling_tests;
 
 #[cfg(test)]
 #[path = "../../tests/support/artifact_preparer_test_database.rs"]

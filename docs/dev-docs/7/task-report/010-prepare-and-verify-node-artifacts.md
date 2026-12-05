@@ -34,3 +34,15 @@
 - 更新 Node README、`artifact_source` 调用测试（覆盖全部四个允许主机及拒绝子域名）及根级公开导出 / 来源解析签名断言。
 - 验证：来源解析与公开契约集成测试 7 项通过；Node 稳定单测 27 项通过；管理器生命周期测试 1 项通过；`cargo clippy -p burncloud-node-runtime --all-targets` 与格式化通过。
 - 平台核对：当前 Windows 本机的定向测试通过；Linux 与 macOS 由跨平台 workflow 矩阵覆盖，尚无本轮远端矩阵运行结果。
+
+## 追加符合性修复
+
+- 摘要成功或失败结果无法持久化时，清理下载文件并返回 `PrepareFailed`；只有摘要不匹配且持久化成功时才按最多一次重试流程继续，并在重试耗尽后返回空路径 `Failed` 回执。
+- `prepare` 在准备成功但管理器发生重大关闭失败时返回关闭错误；准备与关闭同时失败时仍保留准备错误。更新 `ArtifactPreparation::prepare`、`ArtifactPreparer::prepare` 的 rustdoc 和 Node README。
+- 新增 `crates/platform/node/tests/support/artifact_preparer_error_handling.rs`，覆盖摘要持久化失败清理文件、Failed 回执之后发生关闭错误，以及准备错误优先级。
+- 修复 `crates/interfaces/server/src/api/model_deployments.rs` 与 `model_download.rs` 对新版 `start_download` 的调用；两处均启用校验流程，并在 `model_download.rs` 映射当前的 `DownloadError::Executor`。扩展其独立测试。
+- 以上服务层调用属于此前因接口升级而遗留的编译错误；本轮按用户要求补齐，先前报告的“未修改只读目录”状态已解除。
+- 回归测试：`cargo test -p burncloud-download -j 2` 通过（51 项单测、1 项真实外网用例忽略，集成测试与 doc-tests 通过）；Node 稳定用例 30 项通过，管理器生命周期专项 1 项通过；`cargo test -p burncloud-server` 通过。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -j 2`：通过；Clippy 保留下载模块与 `prepare_with_manager` 的既有复杂度警告。
+- `cargo test --workspace -j 2`：失败于 3 个 Node 真实 `edl` 下载用例。两个用例复用了 `edl` 默认下载目录中指向先前构建目录的状态文件，导致最终路径不一致；摘要重试用例报告临时文件重命名失败，并且测试数据库清理由于连接仍占用而失败。其余 Node 单测 31 项通过。
+- 平台核对：本机 Windows 稳定用例与管理器生命周期通过；工作流包含 Ubuntu、Windows、macOS 矩阵。远程真实下载用例被工作流过滤，Linux / macOS 实机结果尚未取得，因此不据此宣称三平台真实下载已验证。
