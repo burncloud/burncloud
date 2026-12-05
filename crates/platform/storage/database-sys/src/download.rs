@@ -5,33 +5,60 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// 持久化下载任务。
+/// 使用稳定数据库 ID 持久化的下载任务。
+///
+/// # Examples
+///
+/// ```
+/// use burncloud_database_sys::SysDownload;
+///
+/// let task = SysDownload {
+///     id: 7,
+///     url: "https://example.invalid/model.bin".to_owned(),
+///     status: "queued".to_owned(),
+///     total_length: None,
+///     completed_length: Some(0),
+///     download_speed: Some(0),
+///     download_dir: "/models".to_owned(),
+///     filename: "model.bin".to_owned(),
+///     retry_count: 0,
+///     error: None,
+///     final_path: None,
+///     completed_at: None,
+///     created_at: None,
+///     updated_at: None,
+///     model: None,
+///     source: None,
+///     revision: None,
+///     variant_id: None,
+///     artifact_uri: None,
+///     checksum: None,
+///     actual_sha256: None,
+/// };
+/// assert_eq!(task.id, 7);
+/// ```
+///
+/// # Notes
+///
+/// 下载执行器的运行期任务 ID 不会写入该记录；`id` 是唯一稳定身份。
 #[derive(sqlx::FromRow, Serialize, Deserialize, Clone)]
 pub struct SysDownload {
     /// 数据库稳定主键。
     pub id: i64,
-    /// aria2 任务标识。
-    pub gid: String,
-    /// 单个下载地址；旧记录从 `uris` 恢复。
-    pub url: Option<String>,
-    /// 下载状态。
+    /// 下载来源。
+    pub url: String,
+    /// 统一下载生命周期状态。
     pub status: String,
-    /// URI JSON 数组，保留以兼容旧数据。
-    pub uris: String,
     /// 文件总字节数。
     pub total_length: Option<i64>,
     /// 已完成字节数。
     pub completed_length: Option<i64>,
     /// 当前下载速度。
     pub download_speed: Option<i64>,
-    /// 保存目录。
-    pub download_dir: Option<String>,
+    /// 规范化目标目录。
+    pub download_dir: String,
     /// 输出文件名。
-    pub filename: Option<String>,
-    /// 连接数配置。
-    pub connections: Option<i64>,
-    /// 分段连接数配置。
-    pub split: Option<i64>,
+    pub filename: String,
     /// 重试次数。
     pub retry_count: i64,
     /// 失败原因。
