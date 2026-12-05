@@ -34,10 +34,20 @@ async fn verifies_all_algorithms_over_multiple_read_chunks(
     let preparer = ArtifactPreparer::new();
     for (algorithm, value) in DIGESTS {
         let expected = Digest::new(algorithm, value)?;
-        assert!(preparer.verify_file_digest(&path, &expected).await?);
+        let verification = preparer.verify_file_digest(&path, &expected).await?;
+        assert!(verification.matches_expected);
+        assert_eq!(
+            verification.actual_sha256,
+            "5a58a1e2c15da6e63673dcebcae452797792758e89d08a41f2c26a8eb1971e8b"
+        );
 
         let wrong = Digest::new(algorithm, "0".repeat(algorithm.expected_hex_length()))?;
-        assert!(!preparer.verify_file_digest(&path, &wrong).await?);
+        assert!(
+            !preparer
+                .verify_file_digest(&path, &wrong)
+                .await?
+                .matches_expected
+        );
     }
 
     tokio::fs::remove_file(path).await?;

@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use burncloud_download::DownloadManager;
+use burncloud_download::{DownloadError, DownloadManager, DownloadTaskHandle, DownloadTaskStatus};
 use md5::Context as Md5Context;
 use sha1::Sha1;
 use sha2::{Digest as HashDigest, Sha256, Sha384, Sha512};
 use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use url::Url;
 
 use super::artifact_request::ArtifactRequest;
@@ -54,12 +54,20 @@ pub trait ArtifactPreparation: Send + Sync {
 /// Node 侧管理下载器生命周期的真实工件准备器。
 pub struct ArtifactPreparer {
     lifecycle: Mutex<ArtifactPreparerLifecycle>,
+    lifecycle_changed: Notify,
 }
 
 #[derive(Default)]
 struct ArtifactPreparerLifecycle {
     download_manager: Option<Arc<DownloadManager>>,
     ref_count: usize,
+    closing: bool,
+}
+
+#[derive(Debug)]
+struct DigestVerification {
+    matches_expected: bool,
+    actual_sha256: String,
 }
 
 impl ArtifactPreparer {
@@ -79,6 +87,7 @@ impl ArtifactPreparer {
     pub fn new() -> Self {
         Self {
             lifecycle: Mutex::new(ArtifactPreparerLifecycle::default()),
+            lifecycle_changed: Notify::new(),
         }
     }
 
@@ -114,49 +123,203 @@ impl ArtifactPreparer {
         url: Url,
         expected_digest: Digest,
     ) -> Result<PreparedArtifact, ArtifactPrepareError> {
-        let source = super::ArtifactSource::try_from(&url)
-            .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?;
+        let source = super::ArtifactSource::try_from(&url).map_err(|error| {
+            let error_kind = match &error {
+                super::ArtifactSourceError::Empty => "empty",
+                super::ArtifactSourceError::InvalidUrl(_) => "invalid_url",
+                super::ArtifactSourceError::UnsupportedScheme(_) => "unsupported_scheme",
+                super::ArtifactSourceError::UnsupportedHost(_) => "unsupported_host",
+            };
+            tracing::warn!(error_kind, "拒绝不受支持的工件来源");
+            ArtifactPrepareError::PrepareFailed(error.to_string())
+        })?;
         let request = ArtifactRequest::new(source, expected_digest);
         let manager = self.acquire_manager().await?;
         let result = self.prepare_with_manager(&manager, &request).await;
         // 先释放当前请求持有的引用，再让生命周期计数归零，确保管理器可以立即停止。
         drop(manager);
-        self.release_manager().await;
-        result
+        let release_result = self.release_manager().await;
+
+        match (result, release_result) {
+            (Err(prepare_error), Err(shutdown_error)) => {
+                tracing::error!(
+                    prepare_error = "prepare_failed",
+                    shutdown_error = ?shutdown_error,
+                    "工件准备与下载管理器关闭均失败，保留准备错误"
+                );
+                Err(prepare_error)
+            }
+            (Err(prepare_error), Ok(())) => Err(prepare_error),
+            (Ok(_), Err(shutdown_error)) => {
+                tracing::error!(error = ?shutdown_error, "工件准备成功但下载管理器关闭失败");
+                Err(shutdown_error)
+            }
+            (Ok(artifact), Ok(())) => Ok(artifact),
+        }
     }
 
     async fn acquire_manager(&self) -> Result<Arc<DownloadManager>, ArtifactPrepareError> {
-        let mut lifecycle = self.lifecycle.lock().await;
-        lifecycle.ref_count += 1;
-        if lifecycle.ref_count == 1 {
+        loop {
+            let notified = self.lifecycle_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let mut lifecycle = self.lifecycle.lock().await;
+            if lifecycle.closing {
+                drop(lifecycle);
+                notified.await;
+                continue;
+            }
+
+            if let Some(manager) = lifecycle.download_manager.as_ref().map(Arc::clone) {
+                if lifecycle.ref_count == 0 {
+                    return Err(ArtifactPrepareError::PrepareFailed(
+                        "download manager lifecycle state is incomplete".to_string(),
+                    ));
+                }
+                lifecycle.ref_count += 1;
+                return Ok(manager);
+            }
+
+            if lifecycle.ref_count != 0 {
+                return Err(ArtifactPrepareError::PrepareFailed(
+                    "download manager lifecycle state is incomplete".to_string(),
+                ));
+            }
+
             match DownloadManager::new().await {
                 Ok(manager) => {
-                    lifecycle.download_manager = Some(Arc::new(manager));
+                    tracing::info!("工件准备器已启动下载管理器");
+                    let manager = Arc::new(manager);
+                    lifecycle.download_manager = Some(Arc::clone(&manager));
+                    lifecycle.ref_count = 1;
+                    return Ok(manager);
                 }
                 Err(error) => {
-                    lifecycle.ref_count = 0;
+                    tracing::error!(error = ?error, "启动工件下载管理器失败");
                     return Err(ArtifactPrepareError::PrepareFailed(error.to_string()));
                 }
             }
         }
-
-        lifecycle.download_manager.as_ref().cloned().ok_or_else(|| {
-            // 只有管理器启动失败才可能破坏该状态；这里保留明确错误，避免静默返回空引用。
-            ArtifactPrepareError::PrepareFailed(
-                "download manager lifecycle state is incomplete".to_string(),
-            )
-        })
     }
 
-    async fn release_manager(&self) {
-        let mut lifecycle = self.lifecycle.lock().await;
-        assert!(
-            lifecycle.ref_count > 0,
-            "artifact preparer reference count must be positive before release"
-        );
-        lifecycle.ref_count -= 1;
-        if lifecycle.ref_count == 0 {
-            lifecycle.download_manager = None;
+    async fn release_manager(&self) -> Result<(), ArtifactPrepareError> {
+        let manager = {
+            let mut lifecycle = self.lifecycle.lock().await;
+            assert!(
+                lifecycle.ref_count > 0,
+                "artifact preparer reference count must be positive before release"
+            );
+            lifecycle.ref_count -= 1;
+            if lifecycle.ref_count > 0 {
+                return Ok(());
+            }
+            if lifecycle.closing {
+                return Err(ArtifactPrepareError::PrepareFailed(
+                    "download manager is already closing".to_string(),
+                ));
+            }
+
+            let manager = lifecycle.download_manager.take().ok_or_else(|| {
+                ArtifactPrepareError::PrepareFailed(
+                    "download manager lifecycle state is incomplete".to_string(),
+                )
+            })?;
+            lifecycle.closing = true;
+            manager
+        };
+
+        let shutdown_result = Self::shutdown_manager(manager).await;
+
+        let lifecycle_consistent = {
+            let mut lifecycle = self.lifecycle.lock().await;
+            let consistent = lifecycle.closing
+                && lifecycle.ref_count == 0
+                && lifecycle.download_manager.is_none();
+            lifecycle.closing = false;
+            consistent
+        };
+        self.lifecycle_changed.notify_waiters();
+
+        if !lifecycle_consistent {
+            tracing::error!("关闭下载管理器后生命周期状态不一致");
+            return Err(ArtifactPrepareError::PrepareFailed(
+                "download manager lifecycle state is inconsistent".to_string(),
+            ));
+        }
+
+        shutdown_result
+    }
+
+    async fn shutdown_manager(manager: Arc<DownloadManager>) -> Result<(), ArtifactPrepareError> {
+        let mut manager = Arc::try_unwrap(manager).map_err(|manager| {
+            let strong_count = Arc::strong_count(&manager);
+            tracing::error!(
+                strong_count,
+                "最后一个准备请求释放时下载管理器仍有其他共享引用"
+            );
+            ArtifactPrepareError::PrepareFailed(
+                "download manager lifecycle state is inconsistent".to_string(),
+            )
+        })?;
+        tracing::info!("工件准备器正在关闭下载管理器");
+
+        match manager.shutdown().await {
+            Ok(()) => Ok(()),
+            Err(first_error) => {
+                tracing::warn!(
+                    attempt = 1,
+                    error = ?first_error,
+                    "首次关闭下载管理器失败，准备重试"
+                );
+                Self::retry_manager_shutdown(&mut manager, first_error).await
+            }
+        }
+    }
+
+    async fn retry_manager_shutdown(
+        manager: &mut DownloadManager,
+        first_error: DownloadError,
+    ) -> Result<(), ArtifactPrepareError> {
+        match manager.shutdown().await {
+            Ok(()) => Ok(()),
+            Err(second_error) => {
+                tracing::warn!(
+                    attempt = 2,
+                    first_error = ?first_error,
+                    error = ?second_error,
+                    "重试关闭下载管理器失败，检查执行器状态"
+                );
+                Self::confirm_executor_stopped(manager, second_error).await
+            }
+        }
+    }
+
+    async fn confirm_executor_stopped(
+        manager: &DownloadManager,
+        shutdown_error: DownloadError,
+    ) -> Result<(), ArtifactPrepareError> {
+        match manager.is_executor_running().await {
+            Ok(false) => {
+                tracing::warn!(
+                    error = ?shutdown_error,
+                    "执行器已退出，忽略关闭错误"
+                );
+                Ok(())
+            }
+            Ok(true) => Err(ArtifactPrepareError::PrepareFailed(format!(
+                "download manager shutdown failed while executor is still running: {shutdown_error}"
+            ))),
+            Err(status_error) => {
+                tracing::error!(
+                    shutdown_error = ?shutdown_error,
+                    status_error = ?status_error,
+                    "无法确认关闭失败后的执行器状态"
+                );
+                Err(ArtifactPrepareError::PrepareFailed(format!(
+                    "download manager shutdown and executor status checks failed: {shutdown_error}; {status_error}"
+                )))
+            }
         }
     }
 
@@ -180,44 +343,72 @@ impl ArtifactPreparer {
         &self,
         manager: &DownloadManager,
         request: &ArtifactRequest,
-    ) -> Result<PathBuf, ArtifactPrepareError> {
-        let path = match request.source() {
+    ) -> Result<(DownloadTaskHandle, PathBuf), ArtifactPrepareError> {
+        let handle = match request.source() {
             super::ArtifactSource::Http(url) => manager
-                .download(url.as_str(), "models")
+                .start_download(url.as_str(), "models", true)
                 .await
-                .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?,
+                .map_err(|error| {
+                    tracing::error!(
+                        error_kind = download_error_category(&error),
+                        "创建工件下载任务失败"
+                    );
+                    ArtifactPrepareError::PrepareFailed(error.to_string())
+                })?,
         };
+        tracing::info!(
+            task_id = handle.task_id,
+            status = ?handle.status,
+            "已创建或复用工件下载任务"
+        );
+        let path = manager
+            .wait_for_task(handle.task_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    task_id = handle.task_id,
+                    error_kind = download_error_category(&error),
+                    "等待工件下载任务失败"
+                );
+                ArtifactPrepareError::PrepareFailed(error.to_string())
+            })?;
         if path.as_os_str().is_empty() || !path.is_absolute() {
             return Err(ArtifactPrepareError::PrepareFailed(
                 "download manager returned an unavailable artifact path".to_string(),
             ));
         }
-        Ok(path)
+        Ok((handle, path))
     }
 
     async fn verify_file_digest(
         &self,
         path: &Path,
         expected_digest: &Digest,
-    ) -> Result<bool, ArtifactPrepareError> {
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?;
+    ) -> Result<DigestVerification, ArtifactPrepareError> {
+        let mut file = tokio::fs::File::open(path).await.map_err(|error| {
+            tracing::error!(error = ?error, "打开工件文件进行摘要校验失败");
+            ArtifactPrepareError::PrepareFailed(error.to_string())
+        })?;
         let mut digest = FileDigest::new(expected_digest.algorithm());
+        let mut sha256 = Sha256::new();
         let mut buffer = vec![0_u8; 64 * 1024];
 
         loop {
-            let bytes_read = file
-                .read(&mut buffer)
-                .await
-                .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?;
+            let bytes_read = file.read(&mut buffer).await.map_err(|error| {
+                tracing::error!(error = ?error, "读取工件文件进行摘要校验失败");
+                ArtifactPrepareError::PrepareFailed(error.to_string())
+            })?;
             if bytes_read == 0 {
                 break;
             }
             digest.update(&buffer[..bytes_read]);
+            sha256.update(&buffer[..bytes_read]);
         }
 
-        Ok(digest.finalize() == expected_digest.value())
+        Ok(DigestVerification {
+            matches_expected: digest.finalize() == expected_digest.value(),
+            actual_sha256: hex::encode(sha256.finalize()),
+        })
     }
 
     async fn prepare_with_manager(
@@ -225,30 +416,169 @@ impl ArtifactPreparer {
         manager: &DownloadManager,
         request: &ArtifactRequest,
     ) -> Result<PreparedArtifact, ArtifactPrepareError> {
-        let first_path = self.download_artifact(manager, request).await?;
-        if self
+        let (first_handle, first_path) = self.download_artifact(manager, request).await?;
+        let first_verification = match self
             .verify_file_digest(&first_path, request.expected_digest())
-            .await?
+            .await
         {
+            Ok(verification) => verification,
+            Err(error) => {
+                self.persist_verification_failure(manager, &first_handle, None, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        };
+        if first_verification.matches_expected {
+            self.persist_verification_success(
+                manager,
+                &first_handle,
+                &first_verification.actual_sha256,
+            )
+            .await?;
             return self.build_receipt(first_path, true);
         }
 
-        tokio::fs::remove_file(&first_path)
-            .await
-            .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?;
+        self.persist_verification_failure(
+            manager,
+            &first_handle,
+            Some(&first_verification.actual_sha256),
+            "artifact digest mismatch",
+        )
+        .await?;
+        tokio::fs::remove_file(&first_path).await.map_err(|error| {
+            tracing::error!(
+                task_id = first_handle.task_id,
+                error = ?error,
+                "删除摘要不匹配的工件失败"
+            );
+            ArtifactPrepareError::PrepareFailed(error.to_string())
+        })?;
 
-        let retry_path = self.download_artifact(manager, request).await?;
-        if self
+        let (retry_handle, retry_path) = self.download_artifact(manager, request).await?;
+        let retry_verification = match self
             .verify_file_digest(&retry_path, request.expected_digest())
-            .await?
+            .await
         {
+            Ok(verification) => verification,
+            Err(error) => {
+                self.persist_verification_failure(manager, &retry_handle, None, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        };
+        if retry_verification.matches_expected {
+            self.persist_verification_success(
+                manager,
+                &retry_handle,
+                &retry_verification.actual_sha256,
+            )
+            .await?;
             return self.build_receipt(retry_path, true);
         }
 
-        tokio::fs::remove_file(&retry_path)
-            .await
-            .map_err(|error| ArtifactPrepareError::PrepareFailed(error.to_string()))?;
+        self.persist_verification_failure(
+            manager,
+            &retry_handle,
+            Some(&retry_verification.actual_sha256),
+            "artifact digest mismatch",
+        )
+        .await?;
+        tokio::fs::remove_file(&retry_path).await.map_err(|error| {
+            tracing::error!(
+                task_id = retry_handle.task_id,
+                error = ?error,
+                "删除复验仍不匹配的工件失败"
+            );
+            ArtifactPrepareError::PrepareFailed(error.to_string())
+        })?;
         self.build_receipt(PathBuf::new(), false)
+    }
+
+    async fn persist_verification_success(
+        &self,
+        manager: &DownloadManager,
+        handle: &DownloadTaskHandle,
+        actual_sha256: &str,
+    ) -> Result<(), ArtifactPrepareError> {
+        let snapshot = manager
+            .get_task(handle.task_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    task_id = handle.task_id,
+                    error = ?error,
+                    "读取工件下载任务状态失败"
+                );
+                ArtifactPrepareError::PrepareFailed(error.to_string())
+            })?
+            .ok_or_else(|| {
+                ArtifactPrepareError::PrepareFailed(
+                    "download task disappeared before digest persistence".to_string(),
+                )
+            })?;
+
+        match snapshot.status {
+            DownloadTaskStatus::Verifying => manager
+                .mark_task_verified(handle.task_id, actual_sha256)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        task_id = handle.task_id,
+                        error = ?error,
+                        "持久化工件摘要成功结果失败"
+                    );
+                    ArtifactPrepareError::PrepareFailed(error.to_string())
+                }),
+            DownloadTaskStatus::Succeeded => Ok(()),
+            status => Err(ArtifactPrepareError::PrepareFailed(format!(
+                "download task {} cannot be marked verified from {status:?}",
+                handle.task_id
+            ))),
+        }
+    }
+
+    async fn persist_verification_failure(
+        &self,
+        manager: &DownloadManager,
+        handle: &DownloadTaskHandle,
+        actual_sha256: Option<&str>,
+        reason: &str,
+    ) -> Result<(), ArtifactPrepareError> {
+        let snapshot = manager
+            .get_task(handle.task_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    task_id = handle.task_id,
+                    error = ?error,
+                    "读取工件下载任务状态失败"
+                );
+                ArtifactPrepareError::PrepareFailed(error.to_string())
+            })?
+            .ok_or_else(|| {
+                ArtifactPrepareError::PrepareFailed(
+                    "download task disappeared before digest persistence".to_string(),
+                )
+            })?;
+
+        match snapshot.status {
+            DownloadTaskStatus::Verifying => manager
+                .mark_task_verification_failed(handle.task_id, actual_sha256, reason)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        task_id = handle.task_id,
+                        error = ?error,
+                        "持久化工件摘要失败结果失败"
+                    );
+                    ArtifactPrepareError::PrepareFailed(error.to_string())
+                }),
+            DownloadTaskStatus::Succeeded => Ok(()),
+            status => Err(ArtifactPrepareError::PrepareFailed(format!(
+                "download task {} cannot be marked verification failed from {status:?}",
+                handle.task_id
+            ))),
+        }
     }
 }
 
@@ -306,6 +636,24 @@ impl FileDigest {
 impl Default for ArtifactPreparer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn download_error_category(error: &DownloadError) -> &'static str {
+    match error {
+        DownloadError::Database(_) => "database",
+        DownloadError::Executor(_) => "executor",
+        DownloadError::Transport(_) => "transport",
+        DownloadError::Io(_) => "io",
+        DownloadError::InvalidUrl(_) => "invalid_url",
+        DownloadError::InvalidDirectory(_) => "invalid_directory",
+        DownloadError::InvalidFilename => "invalid_filename",
+        DownloadError::Failed(_) => "failed",
+        DownloadError::NotificationClosed => "notification_closed",
+        DownloadError::TaskNotFound => "task_not_found",
+        DownloadError::TaskNotCancellable(_) => "task_not_cancellable",
+        DownloadError::Compensation { .. } => "compensation",
+        DownloadError::InvalidRecord(_) => "invalid_record",
     }
 }
 

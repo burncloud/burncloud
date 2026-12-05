@@ -1,0 +1,28 @@
+# 010 实现 Node 工件准备与摘要校验
+
+## 修改的信息
+
+- 为 `ArtifactPreparerLifecycle` 增加 `closing` 状态和关闭完成通知。准备请求共享一个下载管理器；最后一个请求取出管理器后执行关闭，首次失败记录日志并重试一次。重试仍失败时查询子进程状态；确认子进程已退出且生命周期状态一致时忽略关闭错误，否则返回 `PrepareFailed`。
+- 关闭期间到达的新请求等待通知后再获取管理器。准备操作和关闭同时失败时保留准备错误；准备成功但关闭失败时返回关闭错误。
+- 工件下载改用 `start_download(url, "models", true)`，按稳定 `task_id` 调用 `wait_for_task` 获取最终路径。
+- 文件按块读取，在同一次读取中计算请求算法摘要和 SHA-256。对 `Verifying` 任务持久化校验成功或失败及实际 SHA-256；历史 `Succeeded` 任务只复验，不改写旧终态。
+- 摘要不匹配时持久化失败、删除失配文件并进行一次全新下载。再次不匹配时删除新文件并返回空路径的 `Failed` 回执。
+- 生命周期、下载状态和关闭重试均记录 `tracing` 日志；来源与下载错误日志仅保留错误类别和稳定任务 ID，不记录完整 URL 或查询参数。
+
+## 修改的文件与文件内位置
+
+- `crates/platform/node/src/preparation/artifact_preparer.rs`：`ArtifactPreparerLifecycle`、`acquire_manager`、`release_manager`、`shutdown_manager` 与关闭重试辅助函数、`download_artifact`、`verify_file_digest`、`prepare_with_manager` 及校验状态持久化方法。
+- `crates/platform/node/tests/support/artifact_preparer_digest.rs`：校验五种算法的流式摘要结果，并断言同次读取得到的 SHA-256。
+- `crates/platform/node/tests/support/artifact_preparer_lifecycle.rs`：覆盖初始关闭状态、关闭期间等待，以及最后一个引用释放后生命周期状态复位。
+- `crates/platform/node/tests/support/artifact_preparer_prepare.rs`：适配稳定下载句柄与异步管理器关闭。
+
+## 检查结果
+
+- 验收：仅接受 `ArtifactSource` 支持的来源；失败回执清空路径；摘要读取流式计算两类摘要；摘要不匹配只重试一次，删除失败文件后不返回其路径。
+- 验收：并发请求共享管理器；关闭期间的新请求等待；最后一个引用释放时关闭管理器，失败时最多重试一次并检查子进程状态；准备错误优先于关闭错误。
+- `cargo fmt --all`：通过。
+- `cargo clippy -p burncloud-node-runtime --all-targets`：通过。依赖的 `burncloud-download` 仍报告已有 lint 警告。
+- `cargo test -p burncloud-node-runtime`：27 项通过，4 项真实执行器测试失败。当前 Windows 环境没有 `edl` 可执行文件，失败均在子进程启动时报 `program not found`；新加的关闭等待测试、双摘要测试均通过。
+- 定向测试 `cargo test -p burncloud-node-runtime --lib verifies_all_algorithms_over_multiple_read_chunks`：通过。
+- `cargo clippy --workspace --all-targets -j 2` 与 `cargo test --workspace -j 2`：均被只读工作区 `crates/interfaces/server` 中的既有 API 调用阻塞，包括两个 `start_download` 调用缺少第三个参数，以及旧测试引用已删除的 `DownloadError::Aria2`。未修改该只读目录。
+- 日志检查：生命周期启动、关闭和失败重试均有结构化日志；来源和下载任务错误只记录类别，未记录 URL、摘要或凭据。

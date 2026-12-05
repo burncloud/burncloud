@@ -49,8 +49,8 @@ async fn downloads_a_supported_artifact_into_models() -> Result<(), Box<dyn std:
     let manager = preparer.acquire_manager().await?;
     let result = preparer.download_artifact(&manager, &request).await;
     drop(manager);
-    preparer.release_manager().await;
-    let path = result?;
+    preparer.release_manager().await?;
+    let (_, path) = result?;
 
     assert!(path.is_absolute());
     assert!(path.starts_with(models_directory()));
@@ -71,7 +71,7 @@ async fn prepares_a_correctly_verified_artifact_once() -> Result<(), Box<dyn std
     let manager = preparer.acquire_manager().await?;
     let result = preparer.prepare_with_manager(&manager, &request).await;
     drop(manager);
-    preparer.release_manager().await;
+    preparer.release_manager().await?;
     let artifact = result?;
 
     assert_eq!(
@@ -101,7 +101,7 @@ async fn retries_once_and_returns_a_failed_empty_receipt_on_digest_mismatch(
     let manager = preparer.acquire_manager().await?;
     let result = preparer.prepare_with_manager(&manager, &request).await;
     drop(manager);
-    preparer.release_manager().await;
+    preparer.release_manager().await?;
     let artifact = result?;
 
     assert_eq!(
