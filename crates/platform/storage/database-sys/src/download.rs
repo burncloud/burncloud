@@ -898,7 +898,32 @@ impl DownloadDB {
         Ok(())
     }
 
-    /// 按完整模型身份查找最新下载记录。
+    /// 按完整模型和工件身份查找最新下载记录。
+    ///
+    /// 所有身份字段都必须非空；返回记录按创建时间倒序，时间相同时按稳定 ID 倒序。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(db: &burncloud_database_sys::DownloadDB) -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// let task = db
+    ///     .find_model_artifact(
+    ///         "org/model",
+    ///         "huggingface",
+    ///         "main",
+    ///         "model.gguf",
+    ///         "https://example.invalid/model.gguf",
+    ///         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ///     )
+    ///     .await?;
+    /// # let _ = task;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Notes
+    ///
+    /// 只匹配六项身份完全相同的记录；不完整的历史身份不会被推断或补齐。
     #[expect(
         clippy::too_many_arguments,
         reason = "查询必须显式匹配模型、来源、版本、变体、URI 和摘要六项身份"
@@ -912,14 +937,20 @@ impl DownloadDB {
         artifact_uri: &str,
         checksum: &str,
     ) -> Result<Option<SysDownload>> {
+        if [model, source, revision, variant_id, artifact_uri, checksum]
+            .iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return Err(DatabaseError::Query(
+                "模型和工件身份字段不能为空".to_string(),
+            ));
+        }
         self.db
             .fetch_optional_with_params::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, \
-                 download_dir, filename, connections, split, retry_count, error, final_path, \
-                 completed_at, created_at, updated_at, model, source, revision, variant_id, \
-                 artifact_uri, checksum, actual_sha256 FROM sys_downloads \
+                "SELECT * FROM sys_downloads \
                  WHERE model = ? AND source = ? AND revision = ? AND variant_id = ? \
-                   AND artifact_uri = ? AND checksum = ? ORDER BY id DESC LIMIT 1",
+                   AND artifact_uri = ? AND checksum = ? \
+                 ORDER BY created_at IS NULL ASC, created_at DESC, id DESC LIMIT 1",
                 vec![
                     model.to_string(),
                     source.to_string(),
@@ -930,12 +961,29 @@ impl DownloadDB {
                 ],
             )
             .await
+            .map_err(|error| {
+                tracing::error!(error = ?error, "按完整模型工件身份查询下载记录失败");
+                error
+            })
     }
 
-    /// 查找指定仓库修订的下载记录，最新任务在前；旧记录不补造模型身份。
+    /// 查找指定仓库修订且具有完整工件身份的下载记录。
+    ///
+    /// 变体标识、工件 URI 和摘要均须存在且非空；结果按创建时间倒序，时间相同时按稳定 ID 倒序。
     ///
     /// # Examples
-    /// 目录查询传入 `org/model`、`modelscope`、`master`，再逐变体匹配 URI 和摘要。
+    ///
+    /// ```no_run
+    /// # async fn example(db: &burncloud_database_sys::DownloadDB) -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// let tasks = db.model_downloads("org/model", "huggingface", "main").await?;
+    /// # let _ = tasks;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Notes
+    ///
+    /// 旧记录中缺少任一变体身份字段时不会进入结果列表。
     pub async fn model_downloads(
         &self,
         model: &str,
@@ -948,11 +996,20 @@ impl DownloadDB {
         {
             return Err(DatabaseError::Query("模型仓库身份不完整".into()));
         }
-        self.db.fetch_all_with_params::<SysDownload>(
-            "SELECT * FROM sys_downloads WHERE model = ? AND source = ? AND revision = ? \
-             AND variant_id IS NOT NULL AND artifact_uri IS NOT NULL AND checksum IS NOT NULL ORDER BY id DESC",
-            vec![model.into(), source.into(), revision.into()],
-        ).await
+        self.db
+            .fetch_all_with_params::<SysDownload>(
+                "SELECT * FROM sys_downloads WHERE model = ? AND source = ? AND revision = ? \
+                 AND variant_id IS NOT NULL AND TRIM(variant_id) <> '' \
+                 AND artifact_uri IS NOT NULL AND TRIM(artifact_uri) <> '' \
+                 AND checksum IS NOT NULL AND TRIM(checksum) <> '' \
+                 ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
+                vec![model.into(), source.into(), revision.into()],
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(error = ?error, "查询模型下载列表失败");
+                error
+            })
     }
 
     /// Update download status
@@ -1000,27 +1057,56 @@ impl DownloadDB {
         Ok(())
     }
 
-    /// List downloads, optionally filtered by status
+    /// 按可选的统一状态列出下载记录。
+    ///
+    /// `status` 只接受 `queued`、`downloading`、`verifying`、`succeeded`、`failed` 和
+    /// `cancelled`。结果按创建时间倒序，时间相同时按稳定 ID 倒序。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(db: &burncloud_database_sys::DownloadDB) -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// let tasks = db.list(Some("downloading")).await?;
+    /// # let _ = tasks;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Notes
+    ///
+    /// 无效状态返回查询错误；传入 `None` 时返回全部记录。
     pub async fn list(&self, status: Option<&str>) -> Result<Vec<SysDownload>> {
-        match status {
-            Some(s) => {
+        if status.is_some_and(|value| {
+            !matches!(
+                value,
+                "queued" | "downloading" | "verifying" | "succeeded" | "failed" | "cancelled"
+            )
+        }) {
+            return Err(DatabaseError::Query("下载任务状态无效".to_string()));
+        }
+        let result = match status {
+            Some(status) => {
                 self.db
                     .fetch_all_with_params::<SysDownload>(
-                        "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, download_dir, filename, connections, split, retry_count, error, final_path, completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 \
-                         FROM sys_downloads WHERE status = ? ORDER BY created_at DESC",
-                        vec![s.to_string()],
+                        "SELECT * FROM sys_downloads WHERE status = ? \
+                         ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
+                        vec![status.to_string()],
                     )
                     .await
             }
             None => {
                 self.db
                     .fetch_all::<SysDownload>(
-                        "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, download_dir, filename, connections, split, retry_count, error, final_path, completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 \
-                         FROM sys_downloads ORDER BY created_at DESC",
+                        "SELECT * FROM sys_downloads \
+                         ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
                     )
                     .await
             }
-        }
+        };
+        result.map_err(|error| {
+            tracing::error!(error = ?error, "按状态查询下载列表失败");
+            error
+        })
     }
 
     /// 按 GID 查询单条下载记录。

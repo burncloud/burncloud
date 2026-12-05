@@ -5,3 +5,5 @@
 下载状态使用 `queued`、`downloading`、`verifying`、`succeeded`、`failed` 和 `cancelled`。执行器的运行期 ID 不属于持久化记录。
 
 `DownloadDB::insert_task(url, download_dir, filename)` 创建 `queued` 记录并返回稳定 `task_id`。后续进度、完成、失败、取消和摘要校验写入均以该 ID 定位；状态更新受当前状态约束，终态不能被迟到的进度覆盖。
+
+`find_model_artifact` 按完整仓库与工件身份查找最新记录；`model_downloads` 只返回具有非空变体、工件 URI 和摘要的记录；`list` 支持六种统一状态过滤。三个查询均按 `created_at` 倒序，并在时间相同时按稳定 ID 倒序。
