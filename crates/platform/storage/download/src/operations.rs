@@ -1,17 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use burncloud_download_aria2::{
-    quick_start, AddUriOutcome, Aria2Error, Aria2RpcClient, DownloadOptions,
-};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{executor_error, executor_message, DownloadError, Result};
 use crate::executor::ExecutorRuntime;
 use crate::manager::{
-    invalid_record, DownloadManager, DownloadStatus, DownloadTaskHandle, DownloadTaskSnapshot,
-    DownloadTaskStatus, DownloadWaiter, MonitorState, MAX_RETRIES,
+    invalid_record, DownloadManager, DownloadTaskHandle, DownloadTaskSnapshot, DownloadTaskStatus,
+    DownloadWaiter,
 };
 use crate::monitor::monitor_loop;
 use crate::utils::{
@@ -789,140 +786,6 @@ impl DownloadManager {
             Ok(None)
         }
     }
-
-    async fn restore_incomplete(&mut self) -> Result<()> {
-        let records = self.db.list_incomplete().await?;
-        let client = self.rpc_client()?;
-
-        for record in records {
-            let url = match record.url.clone() {
-                Some(url) if !url.is_empty() => url,
-                _ => serde_json::from_str::<Vec<String>>(&record.uris)
-                    .map_err(|error| {
-                        invalid_record(format!("任务 {} 的 URI 数据无效：{error}", record.id))
-                    })?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| invalid_record(format!("任务 {} 缺少有效 URL", record.id)))?,
-            };
-            let saved_dir = record
-                .download_dir
-                .as_deref()
-                .filter(|dir| !dir.is_empty())
-                .unwrap_or("models");
-            let directory = normalize_download_dir(saved_dir).await?;
-            let directory_text = directory.to_string_lossy().into_owned();
-            let filename = record
-                .filename
-                .as_deref()
-                .filter(|filename| !filename.is_empty())
-                .map(sanitize_filename)
-                .or_else(|| {
-                    extract_filename_from_url(&url).map(|filename| sanitize_filename(&filename))
-                })
-                .transpose()?
-                .ok_or_else(|| invalid_record(format!("任务 {} 缺少有效文件名", record.id)))?;
-            let retry_count = u8::try_from(record.retry_count)
-                .map_err(|_| invalid_record(format!("任务 {} 的重试次数无效", record.id)))?;
-            let mut gid = record.gid.clone();
-
-            if let Err(error) = client.tell_status(&gid).await {
-                tracing::warn!(
-                    db_id = record.id,
-                    old_gid = %gid,
-                    error = %error,
-                    "aria2 中找不到已保存任务，尝试重建"
-                );
-                let (rebuilt_gid, rebuilt_task_created) = Self::rebuild_missing_task(
-                    &client,
-                    &url,
-                    &directory_text,
-                    &filename,
-                    &record.gid,
-                    record.id,
-                )
-                .await?;
-                gid = rebuilt_gid;
-                if let Err(error) = self
-                    .db
-                    .update_gid_by_id(record.id, &gid, i64::from(retry_count))
-                    .await
-                {
-                    if rebuilt_task_created {
-                        return match client.remove(&gid).await {
-                            Ok(_) => Err(error.into()),
-                            Err(cleanup) => Err(DownloadError::Compensation {
-                                operation: error.to_string(),
-                                cleanup: cleanup.to_string(),
-                            }),
-                        };
-                    }
-                    return Err(error.into());
-                }
-            }
-
-            let status = DownloadStatus::from_aria2(&record.status).ok_or_else(|| {
-                invalid_record(format!(
-                    "任务 {} 的数据库状态无效：{}",
-                    record.id, record.status
-                ))
-            })?;
-            let state = MonitorState {
-                db_id: record.id,
-                gid: gid.clone(),
-                url,
-                dir: directory,
-                filename,
-                status,
-                retry_count,
-                max_retries: MAX_RETRIES,
-                total_length: record.total_length.unwrap_or(0),
-                completed_length: record.completed_length.unwrap_or(0),
-                download_speed: record.download_speed.unwrap_or(0),
-                waiters: Vec::new(),
-            };
-            let previous = self.monitor_states.lock().await.insert(gid.clone(), state);
-            if previous.is_some() {
-                return Err(invalid_record(format!("数据库中存在重复 aria2 GID：{gid}")));
-            }
-        }
-        Ok(())
-    }
-
-    async fn rebuild_missing_task(
-        client: &Aria2RpcClient,
-        url: &str,
-        directory: &str,
-        filename: &str,
-        old_gid: &str,
-        record_id: i64,
-    ) -> Result<(String, bool)> {
-        let options = download_options(directory, filename);
-        let mut outcome = client.add_uri(vec![url.to_string()], Some(options)).await?;
-        if outcome.gid() == old_gid {
-            // aria2 偶尔会把恢复请求匹配到旧 GID；先移除该匹配任务，再重新创建，避免数据库继续指向旧任务。
-            client.remove(outcome.gid()).await?;
-            outcome = client
-                .add_uri(
-                    vec![url.to_string()],
-                    Some(download_options(directory, filename)),
-                )
-                .await?;
-            if outcome.gid() == old_gid {
-                client.remove(outcome.gid()).await?;
-                return Err(invalid_record(format!(
-                    "任务 {record_id} 重建后仍复用了旧 aria2 GID：{old_gid}"
-                )));
-            }
-        }
-        Ok((outcome.gid().to_string(), outcome.is_created()))
-    }
-
-    fn rpc_client(&self) -> Result<Aria2RpcClient> {
-        self.aria2
-            .create_rpc_client()
-            .ok_or_else(|| Aria2Error::RpcError("aria2 RPC 客户端未就绪".to_string()).into())
-    }
 }
 
 pub(super) async fn settle_task(
@@ -1042,18 +905,6 @@ pub(super) async fn settle_task(
     Ok(())
 }
 
-fn public_status(status: DownloadStatus) -> DownloadTaskStatus {
-    match status {
-        DownloadStatus::Pending => DownloadTaskStatus::Queued,
-        DownloadStatus::Active | DownloadStatus::Waiting | DownloadStatus::Paused => {
-            DownloadTaskStatus::Downloading
-        }
-        DownloadStatus::Completed => DownloadTaskStatus::Verifying,
-        DownloadStatus::Failed => DownloadTaskStatus::Failed,
-        DownloadStatus::Cancelled => DownloadTaskStatus::Cancelled,
-    }
-}
-
 pub(super) fn status_from_record(value: &str) -> Option<DownloadTaskStatus> {
     match value {
         "queued" => Some(DownloadTaskStatus::Queued),
@@ -1150,18 +1001,6 @@ async fn notify_cancelled_waiters(task_id: i64, waiters: Vec<DownloadWaiter>) {
         if waiter.send(Err("下载任务已取消".to_string())).is_err() {
             tracing::debug!(task_id, "下载任务等待者已关闭");
         }
-    }
-}
-
-fn download_options(dir: &str, filename: &str) -> DownloadOptions {
-    DownloadOptions {
-        dir: Some(dir.to_string()),
-        out: Some(filename.to_string()),
-        split: None,
-        max_connection_per_server: None,
-        continue_download: Some(true),
-        allow_overwrite: Some(true),
-        auto_file_renaming: Some(false),
     }
 }
 

@@ -7,7 +7,7 @@
 ## 运行时归档下载
 
 - `download_runtime_archive` 只接受服务端 manifest 中四个已登记目标的固定归档身份，并使用固定 Release 标签 `b12757` 生成 Gitee 附件地址；调用方不能提交 URL、commit 或重定向目标。HTTP 重定向只允许 HTTPS Gitee 附件主机上的匹配文件路径，并限制为两跳。
-- 下载器使用 `reqwest` response stream 将内容写入运行时下载目录的 `.part` 文件，不启动 aria2，也不把整个压缩包载入内存。
+- 下载器使用 `reqwest` response stream 将内容写入运行时下载目录的 `.part` 文件，不启动下载执行器，也不把整个压缩包载入内存。
 - 断点 sidecar 只记录固定资源身份、强 ETag 和已同步的连续字节数。只有 Range 起点、Content-Range、实体 ETag、总长度和本地前缀一致时才续传；不一致时先清理旧实体，再从头下载。
 - 取消或连接中断时，带强 ETag 的有效连续前缀会同步后保留；无强 ETag 时不保留可恢复断点。下载完成还会重新校验 manifest 字节数和完整 SHA-256，校验通过前不会提升为已验证归档。
 - `RuntimeDownloadProgress` 通过 `tokio::sync::watch` 发布；续传时初始值反映已同步前缀，实体变化或校验重试时允许回退到零。
@@ -17,7 +17,7 @@
 
 ## 常规下载错误
 
-`DownloadError` 保留已有错误变体（包括 `Aria2`），新增两种有来源的错误：
+`DownloadError` 使用独立的执行器错误，并保留数据库、URL、路径、文件名、任务状态、通知与补偿错误；另有两种带来源的错误：
 
 - `Transport(reqwest::Error)`：常规下载 HTTP 请求或响应传输出错。
 - `Io(std::io::Error)`：下载文件或断点侧车读写、同步、替换失败。
