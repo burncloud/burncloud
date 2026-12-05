@@ -1,5 +1,6 @@
 //! Database persistence for download module
 
+use burncloud_database::sqlx::Row;
 use burncloud_database::{Database, DatabaseError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -87,16 +88,38 @@ pub struct SysDownload {
     pub actual_sha256: Option<String>,
 }
 
-/// Download database
+/// 下载任务数据库门面。
 pub struct DownloadDB {
     db: Arc<Database>,
 }
 
 impl DownloadDB {
-    /// Create new download database
+    /// 使用默认数据库配置初始化下载数据库门面。
+    ///
+    /// `Database::new` 会建立连接并运行数据库迁移；任一步失败都会原样返回错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// # let _ = downloads;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn new() -> Result<Self> {
-        let db = Database::new().await?;
-        Ok(Self { db: Arc::new(db) })
+        match Database::new().await {
+            Ok(db) => {
+                tracing::info!(database_kind = %db.kind(), "下载数据库已初始化");
+                Ok(Self { db: Arc::new(db) })
+            }
+            Err(error) => {
+                tracing::error!(error = ?error, "初始化下载数据库失败");
+                Err(error)
+            }
+        }
     }
 
     /// 按稳定任务 ID 读取单条记录，避免每次 HTTP 轮询扫描完整历史。
@@ -115,23 +138,64 @@ impl DownloadDB {
             .await
     }
 
-    /// 使用主服务已经打开的数据库连接创建下载数据库门面。
+    /// 复用已初始化的共享数据库连接创建下载数据库门面。
+    ///
+    /// 不会创建新连接或运行迁移。传入尚未初始化的数据库时返回数据库错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use std::sync::Arc;
+    /// use burncloud_database::Database;
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let database = Arc::new(Database::new().await?);
+    /// let downloads = DownloadDB::new_shared_db(database).await?;
+    /// # let _ = downloads;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// 当前数据库连接不可用时返回数据库错误；该方法不会创建新的连接或数据库文件。
+    /// 数据库尚未初始化时返回 `DatabaseError::NotInitialized`。
     pub async fn new_shared_db(db: Arc<Database>) -> Result<Self> {
+        if let Err(error) = db.get_connection() {
+            tracing::error!(error = ?error, "共享下载数据库尚未初始化");
+            return Err(error);
+        }
+        tracing::debug!("复用已初始化的共享下载数据库");
         Ok(Self { db })
     }
 
-    /// Wrap an initialized database connection.
+    /// 取得已初始化数据库的拥有权并创建下载数据库门面。
     ///
-    /// The counterpart of [`SettingDatabase::new_with_db`](crate::SettingDatabase::new_with_db), and it exists
-    /// for the same reason: [`DownloadDB::new`] opens `Database::new()`, which honours `BURNCLOUD_DATABASE_URL`
-    /// and otherwise uses the **shared default path** under the user's data directory. A test that used it would
-    /// write download records into the developer's real database and could not run twice cleanly. This lets a
-    /// caller -- a test, or a binary that already holds a connection -- supply the database instead.
+    /// 不会创建新连接或运行迁移。传入尚未初始化的数据库时返回数据库错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database::Database;
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let database = Database::new().await?;
+    /// let downloads = DownloadDB::new_with_db(database).await?;
+    /// # let _ = downloads;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 数据库尚未初始化时返回 `DatabaseError::NotInitialized`。
     pub async fn new_with_db(db: Database) -> Result<Self> {
+        if let Err(error) = db.get_connection() {
+            tracing::error!(error = ?error, "下载数据库尚未初始化");
+            return Err(error);
+        }
+        tracing::debug!("取得已初始化下载数据库的拥有权");
         Ok(Self { db: Arc::new(db) })
     }
 
@@ -168,45 +232,62 @@ impl DownloadDB {
         Ok(())
     }
 
-    /// 新增下载任务并返回数据库稳定主键。
-    pub async fn insert_task(
-        &self,
-        gid: &str,
-        url: &str,
-        download_dir: &str,
-        filename: &str,
-    ) -> Result<i64> {
-        let uris = serde_json::to_string(&[url])?;
-        let result = self
+    /// 插入一条等待执行的下载任务并返回稳定数据库 ID。
+    ///
+    /// 来源、目录和文件名须已由下载管理器校验并规范化。该方法只写入 `queued` 记录；
+    /// 执行器任务 ID 仅在执行器接受任务后由管理器维护，不会写入数据库。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// let task_id = downloads
+    ///     .insert_task(
+    ///         "https://example.invalid/model.bin",
+    ///         "/models",
+    ///         "model.bin",
+    ///     )
+    ///     .await?;
+    /// # let _ = task_id;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn insert_task(&self, url: &str, download_dir: &str, filename: &str) -> Result<i64> {
+        debug_assert!(!url.trim().is_empty());
+        debug_assert!(!download_dir.trim().is_empty());
+        debug_assert!(!filename.trim().is_empty());
+
+        let rows = self
             .db
-            .execute_query_with_params(
-                r#"INSERT INTO sys_downloads
-                   (gid, url, status, uris, download_dir, filename, updated_at)
-                   VALUES (?, ?, 'pending', ?, ?, ?, ?)"#,
+            .query_with_params(
+                r#"INSERT INTO sys_downloads (url, status, download_dir, filename, updated_at)
+                   VALUES (?, 'queued', ?, ?, ?) RETURNING id"#,
                 vec![
-                    gid.to_string(),
                     url.to_string(),
-                    uris,
                     download_dir.to_string(),
                     filename.to_string(),
                     Self::now_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "新增下载记录")?;
-
-        self.db
-            .fetch_optional_with_params::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, \
-                 download_dir, filename, connections, split, retry_count, error, final_path, \
-                 completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 FROM sys_downloads WHERE gid = ?",
-                vec![gid.to_string()],
-            )
-            .await?
-            .map(|record| record.id)
-            .ok_or_else(|| burncloud_database::DatabaseError::Query(
-                format!("download row was not found after inserting GID {gid}"),
-            ))
+            .await
+            .map_err(|error| {
+                tracing::error!(error = ?error, "写入等待中的下载任务失败");
+                error
+            })?;
+        let row = rows.into_iter().next().ok_or_else(|| {
+            let error = DatabaseError::Query("插入下载任务后未返回稳定 ID".into());
+            tracing::error!(error = ?error, "读取新建下载任务 ID 失败");
+            error
+        })?;
+        let task_id = row.try_get::<i64, _>(0).map_err(|error| {
+            tracing::error!(error = ?error, "读取新建下载任务 ID 失败");
+            DatabaseError::from(error)
+        })?;
+        tracing::info!(task_id, status = "queued", "下载任务已登记");
+        Ok(task_id)
     }
 
     /// 按 GID 读取任务。
