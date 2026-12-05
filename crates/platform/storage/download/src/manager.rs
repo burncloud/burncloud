@@ -2,12 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use burncloud_download_aria2::Aria2Manager;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::DownloadError;
+use crate::{executor::ExecutorRuntime, DownloadError};
 
 pub(super) const MAX_RETRIES: u8 = 1;
 pub(super) type DownloadWaiter = oneshot::Sender<std::result::Result<PathBuf, String>>;
@@ -24,11 +23,11 @@ pub(super) type DownloadWaiter = oneshot::Sender<std::result::Result<PathBuf, St
 ///
 /// # 注意
 ///
-/// aria2 的 `pending`、`active`、`waiting` 和 `paused` 会统一映射为
+/// 执行器的等待与传输状态会统一映射为
 /// `Queued` 或 `Downloading`，不会泄露底层执行状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadTaskStatus {
-    /// 任务已登记，等待 aria2 开始。
+    /// 任务已登记，等待执行器开始。
     Queued,
     /// 任务正在下载或重试。
     Downloading,
@@ -46,16 +45,16 @@ pub enum DownloadTaskStatus {
 ///
 /// # 示例
 ///
-/// 句柄中的 `task_id` 在 aria2 重试或恢复后仍保持不变。
+/// 句柄中的 `task_id` 在执行器重试或恢复后仍保持不变。
 ///
 /// # 注意
 ///
-/// `gid` 只用于当前 aria2 执行实例，不能作为持久化任务标识。
+/// 执行器任务标识只用于当前管理器生命周期，不能作为持久化任务标识。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadTaskHandle {
     /// 下载数据库分配的稳定任务 ID。
     pub task_id: i64,
-    /// 当前 aria2 执行句柄。
+    /// 当前执行器任务标识。
     pub gid: String,
     /// 创建或复用时的初始任务状态。
     pub status: DownloadTaskStatus,
@@ -74,7 +73,7 @@ pub struct DownloadTaskHandle {
 pub struct DownloadTaskSnapshot {
     /// 下载数据库分配的稳定任务 ID。
     pub task_id: i64,
-    /// 当前 aria2 执行句柄。
+    /// 当前执行器任务标识。
     pub gid: String,
     /// 原始下载地址。
     pub url: String,
@@ -86,19 +85,19 @@ pub struct DownloadTaskSnapshot {
     pub status: DownloadTaskStatus,
     /// 已完成字节数。
     pub completed_bytes: u64,
-    /// 文件总字节数；aria2 未提供时为空。
+    /// 文件总字节数；执行器未提供时为空。
     pub total_bytes: Option<u64>,
     /// 当前下载速度，单位为字节 / 秒。
     pub download_speed: u64,
     /// 下载器记录的错误信息。
     pub error: Option<String>,
-    /// aria2 完成后记录的最终文件路径。
+    /// 执行器完成后记录的最终文件路径。
     pub final_path: Option<PathBuf>,
     /// 上层摘要校验成功后持久化的实际 SHA-256 摘要。
     pub actual_sha256: Option<String>,
 }
 
-/// 创建并管理 aria2 下载任务，持久化任务状态并监控下载进度。
+/// 创建并管理下载任务，持久化任务状态并监控下载进度。
 ///
 /// # 示例
 ///
@@ -115,15 +114,31 @@ pub struct DownloadTaskSnapshot {
 ///
 /// # 注意
 ///
-/// 创建管理器需要 Tokio 运行时，并会初始化数据库和 aria2 服务。
+/// 创建管理器需要 Tokio 运行时，并会初始化数据库和 edl 服务。
 pub struct DownloadManager {
-    pub(super) aria2: Arc<Aria2Manager>,
+    pub(super) executor: Arc<ExecutorRuntime>,
     pub(super) db: Arc<burncloud_database_sys::DownloadDB>,
-    pub(super) monitor_states: Arc<Mutex<HashMap<String, MonitorState>>>,
-    pub(super) start_lock: Arc<Mutex<()>>,
-    pub(super) task_lock: Arc<Mutex<()>>,
+    pub(super) task_states: Arc<Mutex<HashMap<i64, TaskRuntimeState>>>,
+    pub(super) start_lock: Mutex<()>,
+    pub(super) task_lock: Mutex<()>,
     pub(super) cancellation: CancellationToken,
     pub(super) monitor: Option<JoinHandle<()>>,
+}
+
+/// 保存单个稳定任务 ID 在当前管理器生命周期中的运行状态。
+pub(super) struct TaskRuntimeState {
+    pub(super) task_id: i64,
+    pub(super) executor_task_id: String,
+    pub(super) url: String,
+    pub(super) download_dir: PathBuf,
+    pub(super) filename: String,
+    pub(super) status: DownloadTaskStatus,
+    pub(super) verification_required: bool,
+    pub(super) retry_count: u8,
+    pub(super) total_bytes: Option<u64>,
+    pub(super) completed_bytes: u64,
+    pub(super) download_speed: u64,
+    pub(super) waiters: Vec<DownloadWaiter>,
 }
 
 /// aria2 任务在本地管理器中的状态。
@@ -220,61 +235,17 @@ impl MonitorState {
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        let aria2 = std::mem::replace(&mut self.aria2, Arc::new(Aria2Manager::new()));
-        let monitor = self.monitor.take();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(shutdown_aria2(monitor, aria2, false));
-            }
-            Err(_) => {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        if let Some(monitor) = monitor {
-                            monitor.abort();
-                        }
-                        tracing::error!(error = %error, "创建 aria2 清理运行时失败");
-                        return;
-                    }
-                };
-                runtime.block_on(shutdown_aria2(monitor, aria2, true));
-            }
-        }
-    }
-}
-
-async fn shutdown_aria2(
-    monitor: Option<JoinHandle<()>>,
-    aria2: Arc<Aria2Manager>,
-    abort_monitor: bool,
-) {
-    wait_for_monitor(monitor, abort_monitor).await;
-    shutdown_aria2_manager(aria2).await;
-}
-
-async fn wait_for_monitor(monitor: Option<JoinHandle<()>>, abort_monitor: bool) {
-    if let Some(monitor) = monitor {
-        if abort_monitor {
+        if let Some(monitor) = self.monitor.take() {
             monitor.abort();
         }
-        if let Err(error) = monitor.await {
-            tracing::error!(error = %error, "等待下载监控任务退出失败");
-        }
-    }
-}
-
-async fn shutdown_aria2_manager(aria2: Arc<Aria2Manager>) {
-    match Arc::try_unwrap(aria2) {
-        Ok(mut aria2) => {
-            if let Err(error) = aria2.shutdown().await {
-                tracing::error!(error = %error, "关闭 aria2 管理器失败");
+        self.executor.terminate_now();
+        if let Ok(states) = self.task_states.try_lock() {
+            if !states.is_empty() {
+                tracing::warn!(
+                    task_count = states.len(),
+                    "下载管理器被丢弃时仍有运行期任务"
+                );
             }
-        }
-        Err(_) => {
-            tracing::error!("关闭 aria2 管理器失败：仍存在其他引用");
         }
     }
 }

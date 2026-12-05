@@ -12,6 +12,33 @@ use crate::error::{DownloadError, Result};
 use crate::manager::{DownloadStatus, MonitorState};
 use crate::utils::existing_database_file;
 
+pub(super) async fn lifecycle_monitor_loop(
+    executor: Arc<crate::executor::ExecutorRuntime>,
+    cancellation: CancellationToken,
+) {
+    let mut ticker = interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tracing::info!(endpoint = %executor.endpoint, "edl 生命周期监控循环已启动");
+
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => break,
+            _ = ticker.tick() => {
+                if let Err(error) = executor.rpc_client.get_global_stat().await {
+                    tracing::error!(
+                        endpoint = %executor.endpoint,
+                        error = ?error,
+                        "edl JSON-RPC 健康检查失败，监控循环退出"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    tracing::info!("edl 生命周期监控循环已退出");
+}
+
 pub(super) async fn monitor_loop(
     aria2: Arc<Aria2Manager>,
     db: Arc<DownloadDB>,

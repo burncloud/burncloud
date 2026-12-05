@@ -7,12 +7,13 @@ use burncloud_download_aria2::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{DownloadError, Result};
+use crate::error::{executor_error, executor_message, DownloadError, Result};
+use crate::executor::ExecutorRuntime;
 use crate::manager::{
     invalid_record, DownloadManager, DownloadStatus, DownloadTaskHandle, DownloadTaskSnapshot,
     DownloadTaskStatus, DownloadWaiter, MonitorState, MAX_RETRIES,
 };
-use crate::monitor::monitor_loop;
+use crate::monitor::lifecycle_monitor_loop;
 use crate::utils::{
     existing_database_file, extract_filename_from_url, normalize_download_dir, sanitize_filename,
     validate_url,
@@ -25,7 +26,7 @@ struct DownloadTarget<'a> {
 }
 
 impl DownloadManager {
-    /// 初始化 aria2 与数据库，恢复未完成任务并启动监控循环。
+    /// 初始化下载数据库、edl 服务与监控循环。
     ///
     /// # 示例
     ///
@@ -39,7 +40,7 @@ impl DownloadManager {
     ///
     /// # 注意
     ///
-    /// 此方法需要 Tokio 运行时，并会启动 aria2 服务。
+    /// 此方法需要 Tokio 运行时，并会启动 edl 服务。
     pub async fn new() -> Result<Self> {
         Self::with_store(burncloud_database_sys::DownloadDB::new().await?).await
     }
@@ -53,48 +54,62 @@ impl DownloadManager {
     /// # Ok(()) }
     /// ```
     /// # Notes
-    /// 与 `new` 一样会恢复未完成任务并启动 aria2，仅应初始化一次。
+    /// 与 `new` 一样会启动 edl 服务，不会恢复数据库中的未完成任务。
     pub async fn with_database(db: Arc<burncloud_database::Database>) -> Result<Self> {
         Self::with_store(burncloud_database_sys::DownloadDB::new_shared_db(db).await?).await
     }
 
     async fn with_store(db: burncloud_database_sys::DownloadDB) -> Result<Self> {
         let db = Arc::new(db);
-        let aria2 = Arc::new(quick_start().await?);
-        let monitor_states = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let executor = Arc::new(ExecutorRuntime::start().await?);
+        let task_states = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let cancellation = CancellationToken::new();
         let mut manager = Self {
-            aria2,
+            executor,
             db,
-            monitor_states,
-            start_lock: Arc::new(tokio::sync::Mutex::new(())),
-            task_lock: Arc::new(tokio::sync::Mutex::new(())),
+            task_states,
+            start_lock: tokio::sync::Mutex::new(()),
+            task_lock: tokio::sync::Mutex::new(()),
             cancellation,
             monitor: None,
         };
-        if let Err(operation) = manager.restore_incomplete().await {
-            let cleanup = match Arc::get_mut(&mut manager.aria2) {
-                Some(aria2) => aria2.shutdown().await.map_err(|error| error.to_string()),
-                None => Err("aria2 管理器仍被其他任务引用".to_string()),
-            };
-            return match cleanup {
-                Ok(()) => Err(operation),
-                Err(cleanup) => Err(DownloadError::Compensation {
-                    operation: operation.to_string(),
-                    cleanup,
-                }),
-            };
-        }
-
-        let aria2 = Arc::clone(&manager.aria2);
-        let db = Arc::clone(&manager.db);
-        let states = Arc::clone(&manager.monitor_states);
+        let executor = Arc::clone(&manager.executor);
         let cancellation = manager.cancellation.clone();
         manager.monitor = Some(tokio::spawn(async move {
-            monitor_loop(aria2, db, states, cancellation).await;
+            lifecycle_monitor_loop(executor, cancellation).await;
         }));
 
         Ok(manager)
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.cancellation.cancel();
+        let monitor_result = match self.monitor.take() {
+            Some(monitor) => monitor
+                .await
+                .map_err(|error| executor_error("等待下载监控循环退出失败", error)),
+            None => Ok(()),
+        };
+        let executor_result = self.executor.shutdown().await;
+
+        let result = match (monitor_result, executor_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(monitor_error), Err(executor_error)) => {
+                tracing::error!(
+                    monitor_error = ?monitor_error,
+                    executor_error = ?executor_error,
+                    "关闭下载管理器时监控与执行器均失败"
+                );
+                Err(executor_message(format!(
+                    "{monitor_error}；关闭执行器也失败：{executor_error}"
+                )))
+            }
+        };
+        if let Err(error) = &result {
+            tracing::error!(error = ?error, "关闭下载管理器失败");
+        }
+        result
     }
 
     /// 创建或复用下载任务，并在任务登记后立即返回。
