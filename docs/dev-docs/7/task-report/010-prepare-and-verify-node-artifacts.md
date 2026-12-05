@@ -26,3 +26,11 @@
 - 定向测试 `cargo test -p burncloud-node-runtime --lib verifies_all_algorithms_over_multiple_read_chunks`：通过。
 - `cargo clippy --workspace --all-targets -j 2` 与 `cargo test --workspace -j 2`：均被只读工作区 `crates/interfaces/server` 中的既有 API 调用阻塞，包括两个 `start_download` 调用缺少第三个参数，以及旧测试引用已删除的 `DownloadError::Aria2`。未修改该只读目录。
 - 日志检查：生命周期启动、关闭和失败重试均有结构化日志；来源和下载任务错误只记录类别，未记录 URL、摘要或凭据。
+
+## 追加符合性修复
+
+- `ArtifactSource::parse` 收窄为契约要求的 `&str` 参数；摘要计算得到的 SHA-256 按持久化约定写入 `sha256:<hex>`。
+- 按 ArtifactPreparer 公开契约，摘要校验不匹配及无法确认的已下载工件均清理文件并返回空路径 `Failed` 回执；来源、下载或文件读写 / 删除错误仍返回 `PrepareFailed`。
+- 更新 Node README、`artifact_source` 调用测试（覆盖全部四个允许主机及拒绝子域名）及根级公开导出 / 来源解析签名断言。
+- 验证：来源解析与公开契约集成测试 7 项通过；Node 稳定单测 27 项通过；管理器生命周期测试 1 项通过；`cargo clippy -p burncloud-node-runtime --all-targets` 与格式化通过。
+- 平台核对：当前 Windows 本机的定向测试通过；Linux 与 macOS 由跨平台 workflow 矩阵覆盖，尚无本轮远端矩阵运行结果。

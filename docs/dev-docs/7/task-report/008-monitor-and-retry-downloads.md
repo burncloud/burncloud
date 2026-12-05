@@ -25,3 +25,9 @@
 - 日志使用 `tracing` 记录任务 ID、状态、重试次数及错误链；重试失败日志会将错误文本中的 HTTP(S) URL 替换为脱敏标记，不记录下载 URL 或签名查询参数。
 - `cargo fmt -p burncloud-download`、`cargo fmt -p burncloud-download -- --check`、`git diff --check`：通过。
 - `cargo clippy -p burncloud-download --all-targets`、`cargo test -p burncloud-download --lib`：未能完成编译。错误集中在 `operations.rs::restore_incomplete` 对旧 `burncloud_download_aria2`、`gid`、`uris` 及旧运行期字段的引用，属于执行顺序第 011 项清理范围；008 测试代码自身的类型错误已修复。
+
+## 追加符合性修复
+
+- 新增 `DownloadDB::update_task_retry_count`，在执行器接受重试任务后按稳定 `task_id` 和当前 `downloading` 状态顺序递增并持久化重试次数；写入失败时清理新执行器任务并进入失败结算。
+- 增加重试次数单次递增、拒绝重复 / 跳号以及完成后保留重试次数的数据库回归测试。
+- `cargo test -p burncloud-download`：51 项通过、1 项忽略；错误来源测试 2 项、公有接口测试 3 项、文档测试 29 项通过。下载状态测试 9 项通过。

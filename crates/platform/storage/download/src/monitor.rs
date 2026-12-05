@@ -448,6 +448,14 @@ async fn retry_task(
         });
     }
 
+    let retry_count = i64::from(snapshot.retry_count.saturating_add(1));
+    if let Err(error) = db
+        .update_task_retry_count(snapshot.task_id, retry_count)
+        .await
+    {
+        return Err(cleanup_retry_task(executor, &new_executor_task_id, error.into()).await);
+    }
+
     let mut states = states.lock().await;
     if let Some(state) = states.get_mut(&snapshot.task_id) {
         if state.executor_task_id != snapshot.executor_task_id || is_terminal(state.status) {

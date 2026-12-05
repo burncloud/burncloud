@@ -138,6 +138,35 @@ async fn progress_validates_values_and_never_reopens_a_terminal_task(
 }
 
 #[tokio::test]
+async fn retry_count_is_persisted_once_for_the_next_active_attempt(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (directory, downloads) = store().await?;
+    let id = insert_task(&downloads, "retry.bin").await?;
+    begin_download(&downloads, id).await?;
+
+    assert!(downloads.update_task_retry_count(id, 0).await.is_err());
+    downloads.update_task_retry_count(id, 1).await?;
+    assert_eq!(
+        downloads
+            .get_by_id(id)
+            .await?
+            .expect("任务存在")
+            .retry_count,
+        1
+    );
+    assert!(downloads.update_task_retry_count(id, 1).await.is_err());
+    assert!(downloads.update_task_retry_count(id, 3).await.is_err());
+
+    downloads
+        .mark_completed(id, &final_path(&directory, "retry.bin"), 100, 100, false)
+        .await?;
+    let completed = downloads.get_by_id(id).await?.expect("任务存在");
+    assert_eq!(completed.status, "succeeded");
+    assert_eq!(completed.retry_count, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn completion_requires_an_absolute_path_and_selects_the_next_state(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (directory, downloads) = store().await?;
@@ -302,25 +331,14 @@ async fn model_identity_is_validated_and_same_identity_is_idempotent(
 async fn digest_success_is_checked_and_idempotent() -> Result<(), Box<dyn std::error::Error>> {
     let (directory, downloads) = store().await?;
     let id = insert_task(&downloads, "verified.bin").await?;
-    downloads
-        .set_identity(
-            id,
-            "org/model",
-            "hub",
-            "main",
-            "variant",
-            "https://example.invalid/verified.bin",
-            SHA_A,
-        )
-        .await?;
     begin_download(&downloads, id).await?;
     downloads
         .mark_completed(id, &final_path(&directory, "verified.bin"), 100, 100, true)
         .await?;
 
+    downloads.mark_verified(id, SHA_A).await?;
+    downloads.mark_verified(id, SHA_A).await?;
     assert!(downloads.mark_verified(id, SHA_B).await.is_err());
-    downloads.mark_verified(id, SHA_A).await?;
-    downloads.mark_verified(id, SHA_A).await?;
     let task = downloads.get_by_id(id).await?.expect("任务存在");
     assert_eq!(task.status, "succeeded");
     assert_eq!(task.actual_sha256.as_deref(), Some(SHA_A));

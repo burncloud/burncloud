@@ -25,3 +25,9 @@
 - `cargo clippy -p burncloud-database-sys --all-targets` 与 `cargo test -p burncloud-database-sys`：未通过编译；`tests/download_and_installation.rs` 仍使用已删除的 `gid`、`uris` 字段以及旧的门面方法参数。库目标和新增门面 / 状态测试目标通过。
 - PostgreSQL 实库测试未执行：`BURNCLOUD_TEST_POSTGRES_URL` 未设置；本任务数据库读写测试使用 SQLite。
 - 日志检查：数据库错误记录稳定任务 ID 与错误链；摘要失败文本和来源 URL不写入日志。
+
+## 追加符合性修复
+
+- `mark_verified` 只校验实际 SHA-256 格式及任务状态，不再要求实际 SHA-256 与模型身份中的期望 `checksum` 相同；Node 同时支持非 SHA-256 的请求摘要算法，而数据库实际值统一保存为带 `sha256:` 前缀的 SHA-256。
+- 更新摘要成功测试，覆盖未设置模型 `checksum` 时仍可按 `Verifying` 状态持久化实际摘要，并验证相同摘要重复提交幂等、不同摘要被拒绝。
+- `cargo test -p burncloud-database-sys --test download_state`：9 项通过。

@@ -219,35 +219,6 @@ impl DownloadDB {
         Utc::now().to_rfc3339()
     }
 
-    /// Add a new download record
-    pub async fn add(
-        &self,
-        gid: &str,
-        uris: Vec<String>,
-        download_dir: Option<&str>,
-        filename: Option<&str>,
-    ) -> Result<()> {
-        let uris_json = serde_json::to_string(&uris)?;
-        let result = self
-            .db
-            .execute_query_with_params(
-                r#"
-                INSERT INTO sys_downloads (gid, status, uris, download_dir, filename, updated_at)
-                VALUES (?, 'active', ?, ?, ?, ?)
-                "#,
-                vec![
-                    gid.to_string(),
-                    uris_json,
-                    download_dir.unwrap_or("").to_string(),
-                    filename.unwrap_or("").to_string(),
-                    Self::now_string(),
-                ],
-            )
-            .await?;
-        ensure_row_updated(result, "新增下载记录")?;
-        Ok(())
-    }
-
     /// 插入一条等待执行的下载任务并返回稳定数据库 ID。
     ///
     /// 来源、目录和文件名须已由下载管理器校验并规范化。该方法只写入 `queued` 记录；
@@ -309,30 +280,6 @@ impl DownloadDB {
         Ok(task_id)
     }
 
-    /// 按 GID 读取任务。
-    pub async fn get_by_gid(&self, gid: &str) -> Result<Option<SysDownload>> {
-        self.db
-            .fetch_optional_with_params::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, \
-                 download_dir, filename, connections, split, retry_count, error, final_path, \
-                 completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 FROM sys_downloads WHERE gid = ?",
-                vec![gid.to_string()],
-            )
-            .await
-    }
-
-    /// 列出需要恢复的任务。
-    pub async fn list_incomplete(&self) -> Result<Vec<SysDownload>> {
-        self.db
-            .fetch_all::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, \
-                 download_dir, filename, connections, split, retry_count, error, final_path, \
-                 completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 FROM sys_downloads \
-                 WHERE status IN ('pending', 'active', 'waiting', 'paused') ORDER BY id",
-            )
-            .await
-    }
-
     /// 查找相同来源和目标下最新的可复用完成任务。
     ///
     /// 只返回处于 `verifying` 或 `succeeded` 且已保存最终路径的记录。
@@ -378,25 +325,6 @@ impl DownloadDB {
                 tracing::error!(error = ?error, "查找可复用下载任务失败");
                 error
             })
-    }
-
-    /// 更新 GID，并保留稳定数据库主键。
-    pub async fn update_gid_by_id(&self, id: i64, gid: &str, retry_count: i64) -> Result<()> {
-        let result = self
-            .db
-            .execute_query_with_params(
-                "UPDATE sys_downloads SET gid = ?, retry_count = ?, status = 'pending', \
-                 error = NULL, updated_at = ? WHERE id = ? AND status IN ('pending','active','waiting','paused')",
-                vec![
-                    gid.to_string(),
-                    retry_count.to_string(),
-                    Self::now_string(),
-                    id.to_string(),
-                ],
-            )
-            .await?;
-        ensure_row_updated(result, "GID 和数据库 ID")?;
-        Ok(())
     }
 
     /// 按稳定任务 ID 更新非终态任务的状态和进度。
@@ -465,6 +393,55 @@ impl DownloadDB {
             total_length,
             "下载进度已持久化"
         );
+        Ok(())
+    }
+
+    /// 按稳定任务 ID 持久化一次已接受的运行期重试。
+    ///
+    /// 只允许活动下载任务从上一次重试次数顺序递增；重复或跳号写入会返回数据库错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads.update_task_retry_count(1, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 任务 ID 或重试次数非法、任务不处于 `downloading` 状态，或更新未命中时返回数据库错误。
+    pub async fn update_task_retry_count(&self, id: i64, retry_count: i64) -> Result<()> {
+        if id <= 0 || retry_count <= 0 {
+            return Err(DatabaseError::Query("下载任务重试次数无效".into()));
+        }
+        let previous_retry_count = retry_count - 1;
+        let result = self
+            .db
+            .execute_query_with_params(
+                "UPDATE sys_downloads SET retry_count = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'downloading' AND retry_count = ?",
+                vec![
+                    retry_count.to_string(),
+                    Self::now_string(),
+                    id.to_string(),
+                    previous_retry_count.to_string(),
+                ],
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "持久化下载重试次数失败");
+                error
+            })?;
+        ensure_row_updated(result, "下载重试次数").map_err(|error| {
+            tracing::error!(task_id = id, retry_count, error = ?error, "下载重试次数状态冲突");
+            error
+        })?;
+        tracing::info!(task_id = id, retry_count, "下载重试次数已持久化");
         Ok(())
     }
 
@@ -784,7 +761,6 @@ impl DownloadDB {
         if let Some(record) = self.get_by_id(id).await? {
             if record.status == "succeeded"
                 && record.actual_sha256.as_deref() == Some(actual_sha256)
-                && record.checksum.as_deref() == Some(actual_sha256)
                 && record
                     .final_path
                     .as_deref()
@@ -799,14 +775,12 @@ impl DownloadDB {
             .execute_query_with_params(
                 "UPDATE sys_downloads SET status = 'succeeded', actual_sha256 = ?, \
                  completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = ? \
-                 AND status = 'verifying' AND checksum = ? \
-                 AND final_path IS NOT NULL AND final_path <> ''",
+                 AND status = 'verifying' AND final_path IS NOT NULL AND final_path <> ''",
                 vec![
                     actual_sha256.to_string(),
                     now.clone(),
                     now,
                     id.to_string(),
-                    actual_sha256.to_string(),
                 ],
             )
             .await
@@ -1012,51 +986,6 @@ impl DownloadDB {
             })
     }
 
-    /// Update download status
-    pub async fn update_status(&self, gid: &str, status: &str) -> Result<()> {
-        self.db
-            .execute_query_with_params(
-                "UPDATE sys_downloads SET status = ?, updated_at = ? WHERE gid = ?",
-                vec![status.to_string(), Self::now_string(), gid.to_string()],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Update download progress
-    pub async fn update_progress(
-        &self,
-        gid: &str,
-        total_length: i64,
-        completed_length: i64,
-        download_speed: i64,
-    ) -> Result<()> {
-        self.db
-            .execute_query_with_params(
-                "UPDATE sys_downloads SET total_length = ?, completed_length = ?, download_speed = ?, updated_at = ? WHERE gid = ?",
-                vec![
-                    total_length.to_string(),
-                    completed_length.to_string(),
-                    download_speed.to_string(),
-                    Self::now_string(),
-                    gid.to_string(),
-                ],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Delete a download record
-    pub async fn delete(&self, gid: &str) -> Result<()> {
-        self.db
-            .execute_query_with_params(
-                "DELETE FROM sys_downloads WHERE gid = ?",
-                vec![gid.to_string()],
-            )
-            .await?;
-        Ok(())
-    }
-
     /// 按可选的统一状态列出下载记录。
     ///
     /// `status` 只接受 `queued`、`downloading`、`verifying`、`succeeded`、`failed` 和
@@ -1107,30 +1036,6 @@ impl DownloadDB {
             tracing::error!(error = ?error, "按状态查询下载列表失败");
             error
         })
-    }
-
-    /// 按 GID 查询单条下载记录。
-    ///
-    /// 只有查询成功且 GID 不存在时才返回 `Ok(None)`；查询失败会向调用方传播，不能被误认为记录不存在。
-    pub async fn get(&self, gid: &str) -> Result<Option<SysDownload>> {
-        self.db
-            .fetch_optional_with_params::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, download_dir, filename, connections, split, retry_count, error, final_path, completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 \
-                 FROM sys_downloads WHERE gid = ?",
-                vec![gid.to_string()],
-            )
-            .await
-    }
-
-    /// Update the GID of a download record (used when restoring incomplete downloads)
-    pub async fn update_gid(&self, old_gid: &str, new_gid: &str) -> Result<()> {
-        self.db
-            .execute_query_with_params(
-                "UPDATE sys_downloads SET gid = ?, updated_at = ? WHERE gid = ?",
-                vec![new_gid.to_string(), Self::now_string(), old_gid.to_string()],
-            )
-            .await?;
-        Ok(())
     }
 }
 

@@ -38,7 +38,7 @@ async fn verifies_all_algorithms_over_multiple_read_chunks(
         assert!(verification.matches_expected);
         assert_eq!(
             verification.actual_sha256,
-            "5a58a1e2c15da6e63673dcebcae452797792758e89d08a41f2c26a8eb1971e8b"
+            "sha256:5a58a1e2c15da6e63673dcebcae452797792758e89d08a41f2c26a8eb1971e8b"
         );
 
         let wrong = Digest::new(algorithm, "0".repeat(algorithm.expected_hex_length()))?;

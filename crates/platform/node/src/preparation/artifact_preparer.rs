@@ -44,6 +44,8 @@ pub trait ArtifactPreparation: Send + Sync {
     /// # 注意
     ///
     /// 实现必须拒绝不支持的来源，并且不能把未通过摘要校验的路径作为成功回执返回。
+    /// 只有来源拒绝、管理器启动、下载或文件读写 / 删除失败返回 `PrepareFailed`；
+    /// 摘要不匹配返回空路径的 `Failed` 回执。
     async fn prepare(
         &self,
         url: Url,
@@ -117,7 +119,9 @@ impl ArtifactPreparer {
     /// # 注意
     ///
     /// 只接受受支持主机名的 HTTP(S) URL。摘要不匹配时最多重新下载并校验一次；
-    /// 两次校验均失败会返回 `Failed` 回执而不是未校验路径。
+    /// 两次校验均失败会返回 `Failed` 回执而不是未校验路径。来源拒绝、管理器启动、
+    /// 下载及文件读写 / 删除失败返回 `PrepareFailed`；内部摘要持久化或管理器关闭失败
+    /// 时会清理本地文件并返回空路径的 `Failed` 回执。
     pub async fn prepare(
         &self,
         url: Url,
@@ -150,9 +154,22 @@ impl ArtifactPreparer {
                 Err(prepare_error)
             }
             (Err(prepare_error), Ok(())) => Err(prepare_error),
-            (Ok(_), Err(shutdown_error)) => {
+            (Ok(artifact), Err(shutdown_error)) => {
                 tracing::error!(error = ?shutdown_error, "工件准备成功但下载管理器关闭失败");
-                Err(shutdown_error)
+                if artifact.is_verified() {
+                    let path = artifact.local_path();
+                    match tokio::fs::remove_file(path).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            tracing::error!(error = ?error, "关闭失败后删除已准备工件失败");
+                            return Err(ArtifactPrepareError::PrepareFailed(error.to_string()));
+                        }
+                    }
+                    self.build_receipt(PathBuf::new(), false)
+                } else {
+                    Ok(artifact)
+                }
             }
             (Ok(artifact), Ok(())) => Ok(artifact),
         }
@@ -407,7 +424,7 @@ impl ArtifactPreparer {
 
         Ok(DigestVerification {
             matches_expected: digest.finalize() == expected_digest.value(),
-            actual_sha256: hex::encode(sha256.finalize()),
+            actual_sha256: format!("sha256:{}", hex::encode(sha256.finalize())),
         })
     }
 
@@ -423,36 +440,57 @@ impl ArtifactPreparer {
         {
             Ok(verification) => verification,
             Err(error) => {
-                self.persist_verification_failure(manager, &first_handle, None, &error.to_string())
-                    .await?;
+                if let Err(persist_error) = self
+                    .persist_verification_failure(manager, &first_handle, None, &error.to_string())
+                    .await
+                {
+                    tracing::error!(
+                        task_id = first_handle.task_id,
+                        error = ?persist_error,
+                        "文件读取失败后持久化校验失败状态失败"
+                    );
+                }
                 return Err(error);
             }
         };
         if first_verification.matches_expected {
-            self.persist_verification_success(
-                manager,
-                &first_handle,
-                &first_verification.actual_sha256,
-            )
-            .await?;
+            if let Err(error) = self
+                .persist_verification_success(
+                    manager,
+                    &first_handle,
+                    &first_verification.actual_sha256,
+                )
+                .await
+            {
+                tracing::error!(
+                    task_id = first_handle.task_id,
+                    error = ?error,
+                    "摘要匹配但持久化结果失败，删除工件并返回失败回执"
+                );
+                self.remove_downloaded_file(first_handle.task_id, &first_path)
+                    .await?;
+                return self.build_receipt(PathBuf::new(), false);
+            }
             return self.build_receipt(first_path, true);
         }
 
-        self.persist_verification_failure(
-            manager,
-            &first_handle,
-            Some(&first_verification.actual_sha256),
-            "artifact digest mismatch",
-        )
-        .await?;
-        tokio::fs::remove_file(&first_path).await.map_err(|error| {
+        if let Err(error) = self
+            .persist_verification_failure(
+                manager,
+                &first_handle,
+                Some(&first_verification.actual_sha256),
+                "artifact digest mismatch",
+            )
+            .await
+        {
             tracing::error!(
                 task_id = first_handle.task_id,
                 error = ?error,
-                "删除摘要不匹配的工件失败"
+                "摘要不匹配后持久化失败状态失败，仍按契约清理并重试"
             );
-            ArtifactPrepareError::PrepareFailed(error.to_string())
-        })?;
+        }
+        self.remove_downloaded_file(first_handle.task_id, &first_path)
+            .await?;
 
         let (retry_handle, retry_path) = self.download_artifact(manager, request).await?;
         let retry_verification = match self
@@ -461,37 +499,73 @@ impl ArtifactPreparer {
         {
             Ok(verification) => verification,
             Err(error) => {
-                self.persist_verification_failure(manager, &retry_handle, None, &error.to_string())
-                    .await?;
+                if let Err(persist_error) = self
+                    .persist_verification_failure(manager, &retry_handle, None, &error.to_string())
+                    .await
+                {
+                    tracing::error!(
+                        task_id = retry_handle.task_id,
+                        error = ?persist_error,
+                        "复验文件读取失败后持久化校验失败状态失败"
+                    );
+                }
                 return Err(error);
             }
         };
         if retry_verification.matches_expected {
-            self.persist_verification_success(
-                manager,
-                &retry_handle,
-                &retry_verification.actual_sha256,
-            )
-            .await?;
+            if let Err(error) = self
+                .persist_verification_success(
+                    manager,
+                    &retry_handle,
+                    &retry_verification.actual_sha256,
+                )
+                .await
+            {
+                tracing::error!(
+                    task_id = retry_handle.task_id,
+                    error = ?error,
+                    "复验摘要匹配但持久化结果失败，删除工件并返回失败回执"
+                );
+                self.remove_downloaded_file(retry_handle.task_id, &retry_path)
+                    .await?;
+                return self.build_receipt(PathBuf::new(), false);
+            }
             return self.build_receipt(retry_path, true);
         }
 
-        self.persist_verification_failure(
-            manager,
-            &retry_handle,
-            Some(&retry_verification.actual_sha256),
-            "artifact digest mismatch",
-        )
-        .await?;
-        tokio::fs::remove_file(&retry_path).await.map_err(|error| {
+        if let Err(error) = self
+            .persist_verification_failure(
+                manager,
+                &retry_handle,
+                Some(&retry_verification.actual_sha256),
+                "artifact digest mismatch",
+            )
+            .await
+        {
             tracing::error!(
                 task_id = retry_handle.task_id,
                 error = ?error,
-                "删除复验仍不匹配的工件失败"
+                "复验摘要不匹配后持久化失败状态失败，仍按契约返回失败回执"
             );
-            ArtifactPrepareError::PrepareFailed(error.to_string())
-        })?;
+        }
+        self.remove_downloaded_file(retry_handle.task_id, &retry_path)
+            .await?;
         self.build_receipt(PathBuf::new(), false)
+    }
+
+    async fn remove_downloaded_file(
+        &self,
+        task_id: i64,
+        path: &Path,
+    ) -> Result<(), ArtifactPrepareError> {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                tracing::error!(task_id, error = ?error, "删除不可交付的工件文件失败");
+                Err(ArtifactPrepareError::PrepareFailed(error.to_string()))
+            }
+        }
     }
 
     async fn persist_verification_success(

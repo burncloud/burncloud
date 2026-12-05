@@ -25,3 +25,9 @@
 - workspace Clippy 未通过：现有 JSON-RPC 执行器及协议测试夹具使用 `serde_json::Value`，触发 workspace `disallowed_types` lint。
 - workspace 测试未通过编译：`crates/interfaces/server` 有两个 `start_download` 调用缺少第三个参数，且旧测试仍引用已移除的 `DownloadError::Aria2`；该目录不在本任务登记的可写工作区中。
 - 日志检查：本任务为旧代码清理，未新增关键业务路径或日志字段；不涉及新增敏感信息日志。
+
+## 追加符合性修复
+
+- 从 `DownloadDB` 删除遗留的 GID 写入、查询、状态更新、进度更新、恢复列表与删除方法；下载记录只通过稳定数据库 ID 操作。
+- README 补充说明下载数据库门面不再暴露执行器 GID 操作入口。
+- `rg` 检查 storage 与 Node 中无上述旧下载门面调用；本轮下载 crate 全测试通过，旧的只读 server 调用仍按原报告记为 workspace 外阻塞。
