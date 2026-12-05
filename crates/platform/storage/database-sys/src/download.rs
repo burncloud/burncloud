@@ -122,10 +122,22 @@ impl DownloadDB {
         }
     }
 
-    /// 按稳定任务 ID 读取单条记录，避免每次 HTTP 轮询扫描完整历史。
+    /// 按稳定任务 ID 读取单条记录。
+    ///
+    /// 不存在的任务返回 `Ok(None)`，数据库错误会传播给调用方。
     ///
     /// # Examples
-    /// 已删除任务返回 `Ok(None)`，数据库读取错误作为 `Err` 返回。
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// let task = downloads.get_by_id(1).await?;
+    /// # let _ = task;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn get_by_id(&self, id: i64) -> Result<Option<SysDownload>> {
         if id <= 0 {
             return Err(DatabaseError::Query("下载任务 ID 必须为正数".into()));
@@ -136,6 +148,10 @@ impl DownloadDB {
                 vec![id.to_string()],
             )
             .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "按稳定 ID 查询下载任务失败");
+                error
+            })
     }
 
     /// 复用已初始化的共享数据库连接创建下载数据库门面。
@@ -260,16 +276,19 @@ impl DownloadDB {
         debug_assert!(!download_dir.trim().is_empty());
         debug_assert!(!filename.trim().is_empty());
 
+        let now = Self::now_string();
         let rows = self
             .db
             .query_with_params(
-                r#"INSERT INTO sys_downloads (url, status, download_dir, filename, updated_at)
-                   VALUES (?, 'queued', ?, ?, ?) RETURNING id"#,
+                r#"INSERT INTO sys_downloads
+                   (url, status, download_dir, filename, created_at, updated_at)
+                   VALUES (?, 'queued', ?, ?, ?, ?) RETURNING id"#,
                 vec![
                     url.to_string(),
                     download_dir.to_string(),
                     filename.to_string(),
-                    Self::now_string(),
+                    now.clone(),
+                    now,
                 ],
             )
             .await
@@ -314,20 +333,40 @@ impl DownloadDB {
             .await
     }
 
-    /// 查找相同 URL、目录和文件名的已完成任务。
+    /// 查找相同来源和目标下最新的可复用完成任务。
+    ///
+    /// 只返回处于 `verifying` 或 `succeeded` 且已保存最终路径的记录。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// let task = downloads
+    ///     .find_completed("https://example.invalid/model.bin", "/models", "model.bin")
+    ///     .await?;
+    /// # let _ = task;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn find_completed(
         &self,
         url: &str,
         download_dir: &str,
         filename: &str,
     ) -> Result<Option<SysDownload>> {
+        debug_assert!(!url.trim().is_empty());
+        debug_assert!(!download_dir.trim().is_empty());
+        debug_assert!(!filename.trim().is_empty());
+
         self.db
             .fetch_optional_with_params::<SysDownload>(
-                "SELECT id, gid, url, status, uris, total_length, completed_length, download_speed, \
-                 download_dir, filename, connections, split, retry_count, error, final_path, \
-                 completed_at, created_at, updated_at, model, source, revision, variant_id, artifact_uri, checksum, actual_sha256 FROM sys_downloads \
+                "SELECT * FROM sys_downloads \
                  WHERE url = ? AND download_dir = ? AND filename = ? \
-                   AND status = 'completed' AND final_path IS NOT NULL ORDER BY id DESC LIMIT 1",
+                   AND status IN ('verifying', 'succeeded') \
+                   AND final_path IS NOT NULL AND final_path <> '' ORDER BY id DESC LIMIT 1",
                 vec![
                     url.to_string(),
                     download_dir.to_string(),
@@ -335,6 +374,10 @@ impl DownloadDB {
                 ],
             )
             .await
+            .map_err(|error| {
+                tracing::error!(error = ?error, "查找可复用下载任务失败");
+                error
+            })
     }
 
     /// 更新 GID，并保留稳定数据库主键。
@@ -356,20 +399,45 @@ impl DownloadDB {
         Ok(())
     }
 
-    /// 更新任务状态和进度。
+    /// 按稳定任务 ID 更新非终态任务的状态和进度。
+    ///
+    /// `total_length == 0` 表示总长度未知；其余字节数与速度不得为负，且已知总长度不得小于已完成数。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads
+    ///     .update_task_progress(1, "downloading", (100, 40, 8))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn update_task_progress(
         &self,
         id: i64,
-        gid: &str,
         status: &str,
         progress: (i64, i64, i64),
     ) -> Result<()> {
         let (total_length, completed_length, download_speed) = progress;
+        if id <= 0
+            || !matches!(status, "queued" | "downloading")
+            || total_length < 0
+            || completed_length < 0
+            || download_speed < 0
+            || (total_length > 0 && completed_length > total_length)
+        {
+            return Err(DatabaseError::Query("下载进度字段无效".into()));
+        }
         let result = self
             .db
             .execute_query_with_params(
                 "UPDATE sys_downloads SET status = ?, total_length = ?, completed_length = ?, \
-                 download_speed = ?, updated_at = ? WHERE id = ? AND gid = ? AND status IN ('pending','active','waiting','paused')",
+                 download_speed = ?, updated_at = ? WHERE id = ? \
+                 AND (status = ? OR (status = 'queued' AND ? = 'downloading'))",
                 vec![
                     status.to_string(),
                     total_length.to_string(),
@@ -377,85 +445,224 @@ impl DownloadDB {
                     download_speed.to_string(),
                     Self::now_string(),
                     id.to_string(),
-                    gid.to_string(),
+                    status.to_string(),
+                    status.to_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "下载进度")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "更新下载进度时数据库写入失败");
+                error
+            })?;
+        ensure_row_updated(result, "下载进度").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化下载进度失败");
+            error
+        })?;
+        tracing::debug!(
+            task_id = id,
+            status,
+            completed_length,
+            total_length,
+            "下载进度已持久化"
+        );
         Ok(())
     }
 
-    /// 持久化成功状态和最终文件信息。
+    /// 保存最终文件信息，并按摘要校验要求结算任务。
+    ///
+    /// 只允许从 `downloading` 状态完成。`verification_required` 为 true 时进入 `verifying`，
+    /// 否则直接进入 `succeeded`。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads
+    ///     .mark_completed(1, "/models/model.bin", 100, 100, true)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn mark_completed(
         &self,
         id: i64,
-        gid: &str,
         final_path: &str,
         total_length: i64,
         completed_length: i64,
+        verification_required: bool,
     ) -> Result<()> {
+        if id <= 0
+            || final_path.trim().is_empty()
+            || !std::path::Path::new(final_path).is_absolute()
+            || total_length < 0
+            || completed_length < 0
+            || completed_length > total_length
+        {
+            return Err(DatabaseError::Query("下载完成字段无效".into()));
+        }
+        let status = if verification_required {
+            "verifying"
+        } else {
+            "succeeded"
+        };
         let now = Self::now_string();
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = 'completed', final_path = ?, total_length = ?, \
-                 completed_length = ?, completed_at = ?, updated_at = ? WHERE id = ? AND gid = ? AND status IN ('pending','active','waiting','paused')",
+                "UPDATE sys_downloads SET status = ?, final_path = ?, total_length = ?, \
+                 completed_length = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'downloading'",
                 vec![
+                    status.to_string(),
                     final_path.to_string(),
                     total_length.to_string(),
                     completed_length.to_string(),
                     now.clone(),
                     now,
                     id.to_string(),
-                    gid.to_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "完成状态")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "写入下载完成状态时数据库操作失败");
+                error
+            })?;
+        ensure_row_updated(result, "完成状态").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化下载完成状态失败");
+            error
+        })?;
+        tracing::info!(task_id = id, status, "下载文件完成状态已持久化");
         Ok(())
     }
 
-    /// 持久化失败状态。
-    pub async fn mark_failed(
-        &self,
-        id: i64,
-        gid: &str,
-        retry_count: i64,
-        error: &str,
-    ) -> Result<()> {
+    /// 将可结算任务标记为 `failed`，并保存重试次数与失败原因。
+    ///
+    /// 不允许覆盖 `succeeded`、`failed` 或 `cancelled` 终态。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads.mark_failed(1, 1, "传输失败").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn mark_failed(&self, id: i64, retry_count: i64, error: &str) -> Result<()> {
+        if id <= 0 || retry_count < 0 || error.trim().is_empty() {
+            return Err(DatabaseError::Query("下载失败状态字段无效".into()));
+        }
         let result = self
             .db
             .execute_query_with_params(
                 "UPDATE sys_downloads SET status = 'failed', retry_count = ?, error = ?, \
-                 updated_at = ? WHERE id = ? AND gid = ? AND status NOT IN ('cancelled', 'succeeded')",
+                 updated_at = ? WHERE id = ? AND status IN ('queued', 'downloading', 'verifying')",
                 vec![
                     retry_count.to_string(),
                     error.to_string(),
                     Self::now_string(),
                     id.to_string(),
-                    gid.to_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "失败状态")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "写入下载失败状态时数据库操作失败");
+                error
+            })?;
+        ensure_row_updated(result, "失败状态").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化下载失败状态失败");
+            error
+        })?;
+        tracing::info!(
+            task_id = id,
+            retry_count,
+            status = "failed",
+            "下载任务失败状态已持久化"
+        );
         Ok(())
     }
 
-    /// 持久化取消状态。
-    pub async fn mark_cancelled(&self, id: i64, gid: &str) -> Result<()> {
+    /// 将仍可取消的任务标记为 `cancelled`。
+    ///
+    /// 已取消任务重复调用时幂等成功；其他终态不会被覆盖。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads.mark_cancelled(1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn mark_cancelled(&self, id: i64) -> Result<()> {
+        if id <= 0 {
+            return Err(DatabaseError::Query("下载任务 ID 必须为正数".into()));
+        }
         let result = self
             .db
             .execute_query_with_params(
                 "UPDATE sys_downloads SET status = 'cancelled', updated_at = ? \
-                 WHERE id = ? AND gid = ? AND status NOT IN ('succeeded', 'failed')",
-                vec![Self::now_string(), id.to_string(), gid.to_string()],
+                 WHERE id = ? AND status IN ('queued', 'downloading', 'verifying')",
+                vec![Self::now_string(), id.to_string()],
             )
-            .await?;
-        ensure_row_updated(result, "取消状态")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "写入下载取消状态时数据库操作失败");
+                error
+            })?;
+        if result.rows_affected() == 0
+            && self
+                .get_by_id(id)
+                .await?
+                .is_some_and(|record| record.status == "cancelled")
+        {
+            tracing::debug!(task_id = id, "下载任务已取消，重复请求幂等成功");
+            return Ok(());
+        }
+        ensure_row_updated(result, "取消状态").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化下载取消状态失败");
+            error
+        })?;
+        tracing::info!(
+            task_id = id,
+            status = "cancelled",
+            "下载任务取消状态已持久化"
+        );
         Ok(())
     }
 
-    /// 持久化完整模型身份，并限制更新只作用于当前稳定任务和 GID。
+    /// 为下载任务写入完整模型与工件身份。
+    ///
+    /// 重复写入相同身份幂等成功；身份不同或任务状态不允许变更时返回数据库错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads
+    ///     .set_identity(
+    ///         1,
+    ///         "org/model",
+    ///         "huggingface",
+    ///         "main",
+    ///         "model.bin",
+    ///         "https://example.invalid/model.bin",
+    ///         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     #[expect(
         clippy::too_many_arguments,
         reason = "模型身份字段必须显式逐项写入，避免把数据库边界隐藏在无约束字符串中"
@@ -463,7 +670,6 @@ impl DownloadDB {
     pub async fn set_identity(
         &self,
         id: i64,
-        gid: &str,
         model: &str,
         source: &str,
         revision: &str,
@@ -471,19 +677,44 @@ impl DownloadDB {
         artifact_uri: &str,
         checksum: &str,
     ) -> Result<()> {
-        if [model, source, revision, variant_id, artifact_uri]
-            .into_iter()
-            .any(|value| value.trim().is_empty())
+        if id <= 0
+            || [model, source, revision, variant_id, artifact_uri]
+                .into_iter()
+                .any(|value| value.trim().is_empty())
             || !valid_sha256(checksum)
         {
             return Err(DatabaseError::Query("下载模型身份字段无效".into()));
+        }
+        if let Some(record) = self.get_by_id(id).await? {
+            if record.model.as_deref() == Some(model)
+                && record.source.as_deref() == Some(source)
+                && record.revision.as_deref() == Some(revision)
+                && record.variant_id.as_deref() == Some(variant_id)
+                && record.artifact_uri.as_deref() == Some(artifact_uri)
+                && record.checksum.as_deref() == Some(checksum)
+            {
+                return Ok(());
+            }
+            if record.model.is_some()
+                || record.source.is_some()
+                || record.revision.is_some()
+                || record.variant_id.is_some()
+                || record.artifact_uri.is_some()
+                || record.checksum.is_some()
+            {
+                return Err(DatabaseError::Query("下载任务模型身份冲突".into()));
+            }
         }
         let result = self
             .db
             .execute_query_with_params(
                 "UPDATE sys_downloads SET model = ?, source = ?, revision = ?, variant_id = ?, \
-                 artifact_uri = ?, checksum = ?, updated_at = ? WHERE id = ? AND gid = ? \
-                 AND (model IS NULL OR (model = ? AND source = ? AND revision = ? AND variant_id = ? AND artifact_uri = ? AND checksum = ?))",
+                 artifact_uri = ?, checksum = ?, updated_at = ? WHERE id = ? \
+                 AND status IN ('queued', 'downloading', 'verifying') \
+                 AND ((model IS NULL AND source IS NULL AND revision IS NULL AND variant_id IS NULL \
+                       AND artifact_uri IS NULL AND checksum IS NULL) \
+                      OR (model = ? AND source = ? AND revision = ? AND variant_id = ? \
+                          AND artifact_uri = ? AND checksum = ?))",
                 vec![
                     model.to_string(),
                     source.to_string(),
@@ -493,67 +724,177 @@ impl DownloadDB {
                     checksum.to_string(),
                     Self::now_string(),
                     id.to_string(),
-                    gid.to_string(), model.into(), source.into(), revision.into(), variant_id.into(), artifact_uri.into(), checksum.into(),
+                    model.to_string(),
+                    source.to_string(),
+                    revision.to_string(),
+                    variant_id.to_string(),
+                    artifact_uri.to_string(),
+                    checksum.to_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "下载身份")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "写入下载模型身份时数据库操作失败");
+                error
+            })?;
+        if result.rows_affected() == 0
+            && self.get_by_id(id).await?.is_some_and(|record| {
+                record.model.as_deref() == Some(model)
+                    && record.source.as_deref() == Some(source)
+                    && record.revision.as_deref() == Some(revision)
+                    && record.variant_id.as_deref() == Some(variant_id)
+                    && record.artifact_uri.as_deref() == Some(artifact_uri)
+                    && record.checksum.as_deref() == Some(checksum)
+            })
+        {
+            return Ok(());
+        }
+        ensure_row_updated(result, "下载身份").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化下载模型身份失败");
+            error
+        })?;
+        tracing::info!(task_id = id, "下载模型身份已持久化");
         Ok(())
     }
 
-    /// 持久化摘要校验成功的终态。
-    pub async fn mark_verified(&self, id: i64, gid: &str, actual_sha256: &str) -> Result<()> {
-        if !valid_sha256(actual_sha256) {
+    /// 将 `verifying` 任务结算为 `succeeded` 并保存实际 SHA-256。
+    ///
+    /// 已成功且摘要相同的重复调用幂等成功；其他状态或摘要不匹配返回错误。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads
+    ///     .mark_verified(
+    ///         1,
+    ///         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn mark_verified(&self, id: i64, actual_sha256: &str) -> Result<()> {
+        if id <= 0 || !valid_sha256(actual_sha256) {
             return Err(DatabaseError::Query("实际 SHA-256 摘要无效".into()));
+        }
+        if let Some(record) = self.get_by_id(id).await? {
+            if record.status == "succeeded"
+                && record.actual_sha256.as_deref() == Some(actual_sha256)
+                && record.checksum.as_deref() == Some(actual_sha256)
+                && record
+                    .final_path
+                    .as_deref()
+                    .is_some_and(|path| !path.is_empty())
+            {
+                return Ok(());
+            }
         }
         let now = Self::now_string();
         let result = self
             .db
             .execute_query_with_params(
                 "UPDATE sys_downloads SET status = 'succeeded', actual_sha256 = ?, \
-                 completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = ? AND gid = ? \
-                 AND status IN ('completed', 'verifying') AND checksum = ? AND final_path IS NOT NULL AND final_path <> ''",
+                 completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = ? \
+                 AND status = 'verifying' AND checksum = ? \
+                 AND final_path IS NOT NULL AND final_path <> ''",
                 vec![
                     actual_sha256.to_string(),
                     now.clone(),
                     now,
                     id.to_string(),
-                    gid.to_string(),
                     actual_sha256.to_string(),
                 ],
             )
-            .await?;
-        ensure_row_updated(result, "摘要校验成功")?;
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = id, error = ?error, "写入摘要校验成功状态时数据库操作失败");
+                error
+            })?;
+        ensure_row_updated(result, "摘要校验成功").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化摘要校验成功状态失败");
+            error
+        })?;
+        tracing::info!(
+            task_id = id,
+            status = "succeeded",
+            "下载摘要校验成功状态已持久化"
+        );
         Ok(())
     }
 
-    /// 持久化摘要校验失败的终态。
+    /// 将 `verifying` 任务标记为摘要校验失败。
+    ///
+    /// `actual_sha256` 可在摘要已计算时提供；错误文本不得为空。
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_database_sys::DatabaseError> {
+    /// use burncloud_database_sys::DownloadDB;
+    ///
+    /// let downloads = DownloadDB::new().await?;
+    /// downloads
+    ///     .mark_verification_failed(1, None, "摘要不匹配")
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn mark_verification_failed(
         &self,
         id: i64,
-        gid: &str,
         actual_sha256: Option<&str>,
         error: &str,
     ) -> Result<()> {
-        if actual_sha256.is_some_and(|digest| !valid_sha256(digest)) || error.trim().is_empty() {
+        if id <= 0
+            || actual_sha256.is_some_and(|digest| !valid_sha256(digest))
+            || error.trim().is_empty()
+        {
             return Err(DatabaseError::Query("摘要失败状态字段无效".into()));
         }
-        let result = self
-            .db
-            .execute_query_with_params(
-                "UPDATE sys_downloads SET status = 'failed', actual_sha256 = ?, error = ?, \
-                 updated_at = ? WHERE id = ? AND gid = ? \
-                 AND status IN ('completed', 'verifying')",
-                vec![
-                    actual_sha256.unwrap_or_default().to_string(),
-                    error.to_string(),
-                    Self::now_string(),
-                    id.to_string(),
-                    gid.to_string(),
-                ],
-            )
-            .await?;
-        ensure_row_updated(result, "摘要校验失败")?;
+        let result = match actual_sha256 {
+            Some(actual_sha256) => self
+                .db
+                .execute_query_with_params(
+                    "UPDATE sys_downloads SET status = 'failed', actual_sha256 = ?, error = ?, \
+                         updated_at = ? WHERE id = ? AND status = 'verifying'",
+                    vec![
+                        actual_sha256.to_string(),
+                        error.to_string(),
+                        Self::now_string(),
+                        id.to_string(),
+                    ],
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(task_id = id, error = ?error, "写入摘要失败状态时数据库操作失败");
+                    error
+                })?,
+            None => self
+                .db
+                .execute_query_with_params(
+                    "UPDATE sys_downloads SET status = 'failed', actual_sha256 = NULL, error = ?, \
+                         updated_at = ? WHERE id = ? AND status = 'verifying'",
+                    vec![error.to_string(), Self::now_string(), id.to_string()],
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(task_id = id, error = ?error, "写入摘要失败状态时数据库操作失败");
+                    error
+                })?,
+        };
+        ensure_row_updated(result, "摘要校验失败").map_err(|error| {
+            tracing::error!(task_id = id, error = ?error, "持久化摘要校验失败状态失败");
+            error
+        })?;
+        tracing::info!(
+            task_id = id,
+            status = "failed",
+            "下载摘要校验失败状态已持久化"
+        );
         Ok(())
     }
 
