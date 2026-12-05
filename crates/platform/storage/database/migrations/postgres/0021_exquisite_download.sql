@@ -14,38 +14,33 @@ SET url = COALESCE(
 
 -- 未完成执行器任务不能跨重启恢复；摘要待验证记录仍可由 Node 重新校验。
 UPDATE sys_downloads
-SET status = CASE lower(BTRIM(status))
-        WHEN 'pending' THEN 'queued'
-        WHEN 'queued' THEN 'queued'
-        WHEN 'active' THEN 'failed'
-        WHEN 'waiting' THEN 'failed'
-        WHEN 'paused' THEN 'failed'
-        WHEN 'downloading' THEN 'failed'
-        WHEN 'verifying' THEN 'verifying'
-        WHEN 'completed' THEN CASE
+SET status = CASE
+        WHEN lower(BTRIM(status)) IN ('completed', 'complete', 'succeeded') THEN CASE
             WHEN checksum IS NULL OR BTRIM(checksum) = '' THEN 'succeeded'
             WHEN actual_sha256 = checksum THEN 'succeeded'
             WHEN actual_sha256 IS NULL THEN 'verifying'
             ELSE 'failed'
         END
-        WHEN 'complete' THEN CASE
-            WHEN checksum IS NULL OR BTRIM(checksum) = '' THEN 'succeeded'
-            WHEN actual_sha256 = checksum THEN 'succeeded'
-            WHEN actual_sha256 IS NULL THEN 'verifying'
+        ELSE CASE lower(BTRIM(status))
+            WHEN 'pending' THEN 'queued'
+            WHEN 'queued' THEN 'queued'
+            WHEN 'active' THEN 'failed'
+            WHEN 'waiting' THEN 'failed'
+            WHEN 'paused' THEN 'failed'
+            WHEN 'downloading' THEN 'failed'
+            WHEN 'verifying' THEN 'verifying'
+            WHEN 'failed' THEN 'failed'
+            WHEN 'error' THEN 'failed'
+            WHEN 'cancelled' THEN 'cancelled'
+            WHEN 'canceled' THEN 'cancelled'
+            WHEN 'removed' THEN 'cancelled'
             ELSE 'failed'
         END
-        WHEN 'succeeded' THEN 'succeeded'
-        WHEN 'failed' THEN 'failed'
-        WHEN 'error' THEN 'failed'
-        WHEN 'cancelled' THEN 'cancelled'
-        WHEN 'canceled' THEN 'cancelled'
-        WHEN 'removed' THEN 'cancelled'
-        ELSE 'failed'
     END,
     error = CASE
         WHEN lower(BTRIM(status)) IN ('active', 'waiting', 'paused', 'downloading') THEN
             concat_ws('；', NULLIF(error, ''), '任务在迁移时尚未完成；迁移后不会自动恢复')
-        WHEN lower(BTRIM(status)) IN ('completed', 'complete')
+        WHEN lower(BTRIM(status)) IN ('completed', 'complete', 'succeeded')
              AND checksum IS NOT NULL AND BTRIM(checksum) <> ''
              AND actual_sha256 IS NOT NULL AND actual_sha256 <> checksum THEN
             concat_ws('；', NULLIF(error, ''), '历史下载摘要不匹配')

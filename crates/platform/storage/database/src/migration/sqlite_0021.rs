@@ -172,7 +172,11 @@ fn migrated_status(record: &LegacyDownload) -> (&'static str, Option<String>) {
         ),
         "verifying" => ("verifying", None),
         "completed" | "complete" | "succeeded" => {
-            match (record.checksum.as_deref(), record.actual_sha256.as_deref()) {
+            let checksum = record
+                .checksum
+                .as_deref()
+                .filter(|checksum| !checksum.trim().is_empty());
+            match (checksum, record.actual_sha256.as_deref()) {
                 (Some(expected), Some(actual)) if expected == actual => ("succeeded", None),
                 (Some(_), None) => ("verifying", None),
                 (Some(_), Some(_)) => ("failed", Some("历史下载摘要不匹配".to_owned())),

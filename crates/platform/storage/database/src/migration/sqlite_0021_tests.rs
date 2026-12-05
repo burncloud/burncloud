@@ -2,6 +2,10 @@ use super::apply;
 use sqlx::any::AnyPoolOptions;
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "迁移回归需在同一旧表中覆盖字段保留与摘要状态映射"
+)]
 async fn migration_preserves_stable_fields_and_removes_executor_columns() {
     sqlx::any::install_default_drivers();
     let pool = AnyPoolOptions::new()
@@ -65,7 +69,27 @@ async fn migration_preserves_stable_fields_and_removes_executor_columns() {
              NULL, NULL, NULL, NULL, NULL, 'sha256:expected', 'sha256:actual'),
             (46, 'old-unknown', NULL, 'unexpected', '["https://example.invalid/unknown"]',
              70, 20, 1, '/models', 'unknown.bin', 0, 'created', 'updated',
-             NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+            (47, 'old-succeeded-empty-checksum', NULL, 'succeeded',
+             '["https://example.invalid/empty-checksum"]', 80, 80, 0, '/models',
+             'empty-checksum.bin', 0, 'created', 'updated', NULL, NULL, NULL, NULL,
+             NULL, '', NULL),
+            (48, 'old-succeeded-verifying', NULL, 'succeeded',
+             '["https://example.invalid/succeeded-verifying"]', 90, 90, 0, '/models',
+             'succeeded-verifying.bin', 0, 'created', 'updated', NULL, NULL, NULL, NULL,
+             NULL, 'sha256:expected', NULL),
+            (49, 'old-succeeded-matching', NULL, 'succeeded',
+             '["https://example.invalid/succeeded-matching"]', 100, 100, 0, '/models',
+             'succeeded-matching.bin', 0, 'created', 'updated', NULL, NULL, NULL, NULL,
+             NULL, 'sha256:matching', 'sha256:matching'),
+            (50, 'old-succeeded-mismatch', NULL, 'succeeded',
+             '["https://example.invalid/succeeded-mismatch"]', 110, 110, 0, '/models',
+             'succeeded-mismatch.bin', 0, 'created', 'updated', NULL, NULL, NULL, NULL,
+             NULL, 'sha256:expected', 'sha256:actual'),
+            (51, 'old-complete-whitespace-checksum', NULL, 'complete',
+             '["https://example.invalid/whitespace-checksum"]', 120, 120, 0, '/models',
+             'whitespace-checksum.bin', 0, 'created', 'updated', NULL, NULL, NULL, NULL,
+             NULL, '   ', NULL)"#,
     )
     .execute(&pool)
     .await
@@ -102,6 +126,15 @@ async fn migration_preserves_stable_fields_and_removes_executor_columns() {
         .5
         .as_deref()
         .is_some_and(|error| error.contains("无法识别旧下载状态")));
+    assert_eq!(rows[6].2, "succeeded");
+    assert_eq!(rows[7].2, "verifying");
+    assert_eq!(rows[8].2, "succeeded");
+    assert_eq!(rows[9].2, "failed");
+    assert!(rows[9]
+        .5
+        .as_deref()
+        .is_some_and(|error| error.contains("摘要不匹配")));
+    assert_eq!(rows[10].2, "succeeded");
 
     let columns = sqlx::query("PRAGMA table_info(sys_downloads)")
         .fetch_all(&pool)

@@ -32,3 +32,12 @@
 - `cargo check -p burncloud-database-sys --lib`、`cargo clippy -p burncloud-database-sys --lib`、library tests 与 `SysDownload` doc-test：通过。
 - `cargo clippy -p burncloud-database-sys --all-targets`：未通过；现有 `tests/download_and_installation.rs` 仍按旧模型访问 `gid`、`uris` 及可空目标字段。这些门面测试随执行顺序由任务 003 / 004 更新，本任务未改动其门面 API。
 - 日志检查：数据库迁移为外部交互任务；新增 tracing span 和开始、完成、失败记录，错误事件保留错误值，未记录 URL 等敏感来源信息。
+
+## 追加符合性修复
+
+- SQLite 与 PostgreSQL 对历史 `completed`、`complete`、`succeeded` 统一按摘要状态映射：无摘要或空白摘要为 `succeeded`，摘要匹配为 `succeeded`，有摘要待校验为 `verifying`，摘要不匹配为 `failed` 并保留迁移错误说明。
+- 修改 `crates/platform/storage/database/src/migration/sqlite_0021.rs` 的 `migrated_status`、`crates/platform/storage/database/migrations/postgres/0021_exquisite_download.sql` 的状态与错误映射。
+- 扩展 `crates/platform/storage/database/src/migration/sqlite_0021_tests.rs`，覆盖旧 `succeeded` 的空摘要、待校验、匹配、不匹配，以及 `complete` 的空白摘要。
+- 回归测试：`cargo test -p burncloud-database sqlite_0021` 通过；新增历史 `succeeded` / 空白摘要映射用例通过。
+- `cargo fmt --all` 与 `cargo clippy --workspace --all-targets -j 2`：通过；Clippy 仍报告下载模块与工件准备器既有复杂度警告。
+- workspace 全量测试在 Node 真实 `edl` 下载用例处失败；下载迁移相关 SQLite 测试通过。
