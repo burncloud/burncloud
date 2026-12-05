@@ -23,7 +23,6 @@ members = [
     "crates/platform/storage/database",
     "crates/platform/storage/database-sys",
     "crates/platform/storage/download",
-    "crates/platform/storage/download-aria2",
     "crates/interfaces/client",
     "crates/interfaces/server",
     "crates/interfaces/service",
@@ -181,7 +180,6 @@ burncloud-database = { path = "crates/platform/storage/database", version = "0.1
 burncloud-commerce-billing = { path = "crates/commerce/billing", version = "0.1.0"  }
 burncloud-database-sys = { path = "crates/platform/storage/database-sys", version = "0.1.0"  }
 burncloud-download = { path = "crates/platform/storage/download", version = "0.1.0"  }
-burncloud-download-aria2 = { path = "crates/platform/storage/download-aria2", version = "0.1.0"  }
 burncloud-installer = { path = "crates/platform/lifecycle/installer", version = "0.1.0"  }
 burncloud-node-runtime = { path = "crates/platform/node", version = "0.1.0"  }
 burncloud-router = { path = "crates/traffic/router", version = "0.1.0"  }
