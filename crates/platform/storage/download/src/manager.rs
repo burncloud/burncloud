@@ -45,17 +45,23 @@ pub enum DownloadTaskStatus {
 ///
 /// # 示例
 ///
-/// 句柄中的 `task_id` 在执行器重试或恢复后仍保持不变。
+/// ```rust
+/// use burncloud_download::{DownloadTaskHandle, DownloadTaskStatus};
+///
+/// let handle = DownloadTaskHandle {
+///     task_id: 7,
+///     status: DownloadTaskStatus::Queued,
+/// };
+/// assert_eq!(handle.task_id, 7);
+/// ```
 ///
 /// # 注意
 ///
-/// 执行器任务标识只用于当前管理器生命周期，不能作为持久化任务标识。
+/// 执行器任务标识只保存在管理器内部。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadTaskHandle {
     /// 下载数据库分配的稳定任务 ID。
     pub task_id: i64,
-    /// 当前执行器任务标识。
-    pub gid: String,
     /// 创建或复用时的初始任务状态。
     pub status: DownloadTaskStatus,
 }
@@ -139,6 +145,33 @@ pub(super) struct TaskRuntimeState {
     pub(super) completed_bytes: u64,
     pub(super) download_speed: u64,
     pub(super) waiters: Vec<DownloadWaiter>,
+}
+
+impl TaskRuntimeState {
+    pub(super) fn matches_key(
+        &self,
+        url: &str,
+        directory: &std::path::Path,
+        filename: &str,
+    ) -> bool {
+        self.url == url
+            && self.download_dir.as_path() == directory
+            && self.filename == filename
+            && !matches!(
+                self.status,
+                DownloadTaskStatus::Succeeded
+                    | DownloadTaskStatus::Failed
+                    | DownloadTaskStatus::Cancelled
+            )
+    }
+
+    pub(super) fn join(&mut self, verification_required: bool) -> DownloadTaskHandle {
+        self.verification_required |= verification_required;
+        DownloadTaskHandle {
+            task_id: self.task_id,
+            status: self.status,
+        }
+    }
 }
 
 /// aria2 任务在本地管理器中的状态。

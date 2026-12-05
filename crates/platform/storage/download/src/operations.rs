@@ -19,12 +19,6 @@ use crate::utils::{
     validate_url,
 };
 
-struct DownloadTarget<'a> {
-    url: &'a str,
-    directory: &'a str,
-    filename: &'a str,
-}
-
 impl DownloadManager {
     /// 初始化下载数据库、edl 服务与监控循环。
     ///
@@ -121,7 +115,7 @@ impl DownloadManager {
     /// #     manager: &burncloud_download::DownloadManager,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let handle = manager
-    ///     .start_download("https://example.com/model.gguf", "models")
+    ///     .start_download("https://example.com/model.gguf", "models", true)
     ///     .await?;
     /// println!("task {}", handle.task_id);
     /// # Ok(())
@@ -130,11 +124,27 @@ impl DownloadManager {
     ///
     /// # 注意
     ///
-    /// 此方法只负责校验、登记和监控注册，不等待下载完成；`gid` 只在当前 aria2
-    /// 执行期间稳定，调用方应保存 `task_id`。
-    pub async fn start_download(&self, url: &str, dir: &str) -> Result<DownloadTaskHandle> {
-        validate_url(url).await?;
-        let filename = extract_filename_from_url(url)
+    /// 此方法校验并登记任务后立即返回；调用方只需保存稳定 `task_id`。
+    ///
+    /// `verification_required` 为 `true` 时，传输完成后等待调用方提交摘要校验结果。
+    pub async fn start_download(
+        &self,
+        url: &str,
+        dir: &str,
+        verification_required: bool,
+    ) -> Result<DownloadTaskHandle> {
+        self.start_download_internal(url, dir, verification_required)
+            .await
+    }
+
+    async fn start_download_internal(
+        &self,
+        url: &str,
+        dir: &str,
+        verification_required: bool,
+    ) -> Result<DownloadTaskHandle> {
+        let url = validate_url(url).await?.to_string();
+        let filename = extract_filename_from_url(&url)
             .as_deref()
             .map(sanitize_filename)
             .transpose()?
@@ -143,24 +153,25 @@ impl DownloadManager {
         let directory_text = directory.to_string_lossy().into_owned();
 
         let _start_guard = self.start_lock.lock().await;
-        if let Some(state) = self
-            .monitor_states
-            .lock()
-            .await
-            .values()
-            .find(|state| state.has_key(url, &directory_text, &filename))
         {
-            return Ok(handle_from_monitor_state(state));
+            let mut states = self.task_states.lock().await;
+            if let Some(state) = states
+                .values_mut()
+                .find(|state| state.matches_key(&url, &directory, &filename))
+            {
+                return Ok(state.join(verification_required));
+            }
         }
 
         if let Some(record) = self
-            .find_reusable_record(url, &directory_text, &filename)
+            .find_reusable_record(&url, &directory_text, &filename)
             .await?
         {
             return handle_from_record(&record);
         }
 
-        self.start_or_join(url, directory, filename).await
+        self.start_or_join(&url, directory, filename, verification_required)
+            .await
     }
 
     /// 读取指定稳定任务 ID 的当前下载快照。
@@ -378,7 +389,7 @@ impl DownloadManager {
     /// #     manager: &burncloud_download::DownloadManager,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let handle = manager
-    ///     .start_download("https://example.com/model.gguf", "models")
+    ///     .start_download("https://example.com/model.gguf", "models", true)
     ///     .await?;
     /// let path = manager.wait_for_task(handle.task_id).await?;
     /// println!("{}", path.display());
@@ -444,10 +455,9 @@ impl DownloadManager {
     ///
     /// # 注意
     ///
-    /// 这是兼容旧调用方的等待包装：先调用 `start_download` 登记任务，再调用
-    /// `wait_for_task` 等待同一稳定任务 ID。新模型下载接口应直接使用分离的异步生命周期。
+    /// 这是普通下载的等待包装：登记不要求摘要校验的任务，再等待同一稳定任务 ID。
     pub async fn download(&self, url: &str, dir: &str) -> Result<PathBuf> {
-        let handle = self.start_download(url, dir).await?;
+        let handle = self.start_download_internal(url, dir, false).await?;
         self.wait_for_task(handle.task_id).await
     }
 
@@ -456,106 +466,83 @@ impl DownloadManager {
         url: &str,
         directory: PathBuf,
         filename: String,
+        verification_required: bool,
     ) -> Result<DownloadTaskHandle> {
-        let client = self.rpc_client()?;
         let directory_text = directory.to_string_lossy().into_owned();
-        let outcome = client
-            .add_uri(
-                vec![url.to_string()],
-                Some(download_options(&directory_text, &filename)),
-            )
-            .await?;
-        let gid = outcome.gid().to_string();
-        let db_id = self
-            .persist_task(
-                &client,
-                outcome,
-                &gid,
-                DownloadTarget {
-                    url,
-                    directory: &directory_text,
-                    filename: &filename,
-                },
-            )
-            .await?;
-
-        let mut states = self.monitor_states.lock().await;
-        if let Some(state) = states
-            .values()
-            .find(|state| state.has_key(url, &directory_text, &filename))
+        let task_id = self.db.insert_task(url, &directory_text, &filename).await?;
+        let output_path = directory.join(&filename);
+        let executor_task_id = match self
+            .executor
+            .rpc_client
+            .add_uri(url, &output_path.to_string_lossy())
+            .await
         {
-            return Ok(handle_from_monitor_state(state));
-        }
-        if let Some(state) = states.get_mut(&gid) {
-            if state.db_id != db_id
-                || state.url != url
-                || state.dir != directory
-                || state.filename != filename
-            {
-                return Err(invalid_record(format!(
-                    "aria2 GID {gid} is already registered to a different download"
-                )));
+            Ok(task_id) => task_id,
+            Err(operation) => {
+                let error = self.fail_registration(task_id, None, operation).await;
+                tracing::error!(task_id, error = ?error, "提交 edl 下载任务失败");
+                return Err(error);
             }
-            return Ok(handle_from_monitor_state(state));
-        }
+        };
 
-        let state = MonitorState {
-            db_id,
-            gid: gid.clone(),
+        let state = crate::manager::TaskRuntimeState {
+            task_id,
+            executor_task_id: executor_task_id.clone(),
             url: url.to_string(),
-            dir: directory,
+            download_dir: directory,
             filename,
-            status: DownloadStatus::Pending,
+            status: DownloadTaskStatus::Queued,
+            verification_required,
             retry_count: 0,
-            max_retries: MAX_RETRIES,
-            total_length: 0,
-            completed_length: 0,
+            total_bytes: None,
+            completed_bytes: 0,
             download_speed: 0,
             waiters: Vec::new(),
         };
-        let handle = handle_from_monitor_state(&state);
-        states.insert(gid, state);
+        let handle = DownloadTaskHandle {
+            task_id,
+            status: state.status,
+        };
+        let mut states = self.task_states.lock().await;
+        if states.contains_key(&task_id) {
+            drop(states);
+            let operation = invalid_record(format!(
+                "稳定任务 ID {task_id} 已存在于下载管理器运行期状态表"
+            ));
+            let error = self
+                .fail_registration(task_id, Some(&executor_task_id), operation)
+                .await;
+            tracing::error!(task_id, error = ?error, "登记 edl 下载任务到运行期状态表失败");
+            return Err(error);
+        }
+        states.insert(task_id, state);
+        tracing::info!(task_id, status = "queued", "下载任务已登记并提交给 edl");
         Ok(handle)
     }
 
-    async fn persist_task(
+    async fn fail_registration(
         &self,
-        client: &Aria2RpcClient,
-        outcome: AddUriOutcome,
-        gid: &str,
-        target: DownloadTarget<'_>,
-    ) -> Result<i64> {
-        let DownloadTarget {
-            url,
-            directory,
-            filename,
-        } = target;
-        match outcome {
-            AddUriOutcome::Created(_) => {
-                match self.db.insert_task(gid, url, directory, filename).await {
-                    Ok(id) => Ok(id),
-                    Err(error) => match client.remove(gid).await {
-                        Ok(_) => Err(error.into()),
-                        Err(cleanup) => Err(DownloadError::Compensation {
-                            operation: error.to_string(),
-                            cleanup: cleanup.to_string(),
-                        }),
-                    },
-                }
+        task_id: i64,
+        executor_task_id: Option<&str>,
+        operation: DownloadError,
+    ) -> DownloadError {
+        let mut cleanup_errors = Vec::new();
+        if let Some(executor_task_id) = executor_task_id {
+            if let Err(error) = self.executor.rpc_client.remove_task(executor_task_id).await {
+                cleanup_errors.push(format!("移除 edl 任务失败：{error}"));
             }
-            AddUriOutcome::Existing(_) => {
-                if let Some(record) = self.db.get_by_gid(gid).await? {
-                    return Ok(record.id);
-                }
-                match self.db.insert_task(gid, url, directory, filename).await {
-                    Ok(id) => Ok(id),
-                    Err(insert_error) => self
-                        .db
-                        .get_by_gid(gid)
-                        .await?
-                        .map(|record| record.id)
-                        .ok_or(insert_error.into()),
-                }
+        }
+        let operation_message = operation.to_string();
+        if let Err(error) = self.db.mark_failed(task_id, 0, &operation_message).await {
+            cleanup_errors.push(format!("持久化下载任务失败状态失败：{error}"));
+        }
+
+        if cleanup_errors.is_empty() {
+            operation
+        } else {
+            DownloadError::Compensation {
+                operation: operation_message,
+                cleanup: cleanup_errors.join("；"),
             }
         }
     }
@@ -566,30 +553,17 @@ impl DownloadManager {
         directory: &str,
         filename: &str,
     ) -> Result<Option<burncloud_database_sys::SysDownload>> {
-        for record in self.db.list(None).await? {
-            if record.url.as_deref() != Some(url)
-                || record.download_dir.as_deref() != Some(directory)
-                || record.filename.as_deref() != Some(filename)
-            {
-                continue;
-            }
-            if matches!(record.status.as_str(), "failed" | "cancelled") {
-                continue;
-            }
-            if matches!(
-                record.status.as_str(),
-                "completed" | "succeeded" | "verifying"
-            ) {
-                let Some(path) = record.final_path.as_deref() else {
-                    continue;
-                };
-                if existing_database_file(path).await?.is_none() {
-                    continue;
-                }
-            }
-            return Ok(Some(record));
+        let Some(record) = self.db.find_completed(url, directory, filename).await? else {
+            return Ok(None);
+        };
+        let Some(path) = record.final_path.as_deref() else {
+            return Ok(None);
+        };
+        if existing_database_file(path).await?.is_some() {
+            Ok(Some(record))
+        } else {
+            Ok(None)
         }
-        Ok(None)
     }
 
     async fn remove_monitor_state(&self, task_id: i64) -> Vec<DownloadWaiter> {
@@ -765,14 +739,6 @@ pub(super) fn status_from_record(value: &str) -> Option<DownloadTaskStatus> {
     }
 }
 
-fn handle_from_monitor_state(state: &MonitorState) -> DownloadTaskHandle {
-    DownloadTaskHandle {
-        task_id: state.db_id,
-        gid: state.gid.clone(),
-        status: public_status(state.status),
-    }
-}
-
 fn handle_from_record(record: &burncloud_database_sys::SysDownload) -> Result<DownloadTaskHandle> {
     let status = status_from_record(&record.status).ok_or_else(|| {
         invalid_record(format!(
@@ -782,7 +748,6 @@ fn handle_from_record(record: &burncloud_database_sys::SysDownload) -> Result<Do
     })?;
     Ok(DownloadTaskHandle {
         task_id: record.id,
-        gid: record.gid.clone(),
         status,
     })
 }

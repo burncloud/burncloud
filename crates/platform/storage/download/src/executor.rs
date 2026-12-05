@@ -191,7 +191,27 @@ impl EdlRpcClient {
         Ok(result)
     }
 
+    pub(super) async fn add_uri(&self, url: &str, output: &str) -> Result<String, DownloadError> {
+        let result = self
+            .call_with_params("addUri", json!({ "url": url, "out": output }))
+            .await?;
+        result
+            .as_str()
+            .filter(|task_id| !task_id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| executor_message("edl addUri 未返回有效任务 ID"))
+    }
+
+    pub(super) async fn remove_task(&self, task_id: &str) -> Result<(), DownloadError> {
+        self.call_with_params("remove", json!([task_id])).await?;
+        Ok(())
+    }
+
     async fn call(&self, method: &str) -> Result<Value, DownloadError> {
+        self.call_with_params(method, json!([])).await
+    }
+
+    async fn call_with_params(&self, method: &str, params: Value) -> Result<Value, DownloadError> {
         let client = self
             .client
             .lock()
@@ -206,7 +226,7 @@ impl EdlRpcClient {
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": method,
-                "params": [],
+                "params": params,
             }))
             .send()
             .await

@@ -25,8 +25,9 @@ pub(super) fn extract_filename_from_url(url: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) async fn validate_url(url: &str) -> Result<()> {
-    let parsed = Url::parse(url).map_err(|error| DownloadError::InvalidUrl(error.to_string()))?;
+pub(super) async fn validate_url(url: &str) -> Result<Url> {
+    let mut parsed =
+        Url::parse(url).map_err(|error| DownloadError::InvalidUrl(error.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(DownloadError::InvalidUrl(
             "仅允许 HTTP 或 HTTPS".to_string(),
@@ -52,7 +53,8 @@ pub(super) async fn validate_url(url: &str) -> Result<()> {
             "目标地址不能是回环、私有或链路本地地址".to_string(),
         ));
     }
-    Ok(())
+    parsed.set_fragment(None);
+    Ok(parsed)
 }
 
 pub(super) async fn normalize_download_dir(dir: &str) -> Result<PathBuf> {
