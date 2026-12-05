@@ -174,81 +174,202 @@ impl DownloadManager {
             .await
     }
 
-    /// 读取指定稳定任务 ID 的当前下载快照。
+    /// 按稳定任务 ID 读取并合并数据库记录和运行期状态。
     ///
     /// # 示例
     ///
-    /// 查询成功但没有对应记录时返回 `None`，数据库或字段解析失败则返回错误。
+    /// ```no_run
+    /// # async fn example(
+    /// #     manager: &burncloud_download::DownloadManager,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// if let Some(snapshot) = manager.get_task(7).await? {
+    ///     println!("task {}: {:?}", snapshot.task_id, snapshot.status);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # 注意
     ///
-    /// 任务快照只包含 aria2 与数据库可见的下载信息；摘要校验由上层服务维护。
+    /// 不存在的任务返回 `None`；损坏的持久化字段返回 `InvalidRecord`。
     pub async fn get_task(&self, task_id: i64) -> Result<Option<DownloadTaskSnapshot>> {
+        if task_id <= 0 {
+            return Err(invalid_record("下载任务 ID 必须为正数"));
+        }
         let record = self.db.get_by_id(task_id).await?;
         let Some(record) = record else {
             return Ok(None);
         };
+        if record.id != task_id {
+            return Err(invalid_record(format!(
+                "查询任务 ID {task_id} 与数据库记录 ID {} 不一致",
+                record.id
+            )));
+        }
 
-        let state = self
-            .monitor_states
-            .lock()
-            .await
-            .values()
-            .find(|state| state.db_id == task_id)
-            .map(|state| {
+        let database_status = status_from_record(&record.status).ok_or_else(|| {
+            invalid_record(format!(
+                "任务 {} 的数据库状态无效：{}",
+                record.id, record.status
+            ))
+        })?;
+        let url = record_url(&record)?;
+        let download_dir = record_download_dir(&record)?;
+        let filename = record_filename(&record)?;
+        let database_total = record
+            .total_length
+            .map(|value| non_negative_bytes(value, "total_length"))
+            .transpose()?;
+        let database_completed = record
+            .completed_length
+            .map(|value| non_negative_bytes(value, "completed_length"))
+            .transpose()?
+            .unwrap_or(0);
+        let database_speed = record
+            .download_speed
+            .map(|value| non_negative_bytes(value, "download_speed"))
+            .transpose()?
+            .unwrap_or(0);
+        if database_total.is_some_and(|total| database_completed > total) {
+            return Err(invalid_record(format!(
+                "任务 {} 的已完成字节数大于总字节数",
+                record.id
+            )));
+        }
+
+        let final_path = record
+            .final_path
+            .map(|path| {
+                if path.trim().is_empty() {
+                    return Err(invalid_record(format!("任务 {} 的最终路径为空", record.id)));
+                }
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err(invalid_record(format!(
+                        "任务 {} 的最终路径不是绝对路径",
+                        record.id
+                    )));
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        if matches!(
+            database_status,
+            DownloadTaskStatus::Verifying | DownloadTaskStatus::Succeeded
+        ) && final_path.is_none()
+        {
+            return Err(invalid_record(format!(
+                "任务 {} 的完成状态缺少最终路径",
+                record.id
+            )));
+        }
+        if record
+            .error
+            .as_deref()
+            .is_some_and(|error| error.trim().is_empty())
+        {
+            return Err(invalid_record(format!("任务 {} 的错误信息为空", record.id)));
+        }
+        if record
+            .actual_sha256
+            .as_deref()
+            .is_some_and(|digest| !valid_sha256(digest))
+        {
+            return Err(invalid_record(format!("任务 {} 的实际摘要无效", record.id)));
+        }
+
+        let runtime = self.task_states.lock().await;
+        let state = runtime.get(&task_id);
+        let (status, total_bytes, completed_bytes, download_speed) = match state {
+            Some(state)
+                if state.task_id != task_id
+                    || state.url != url
+                    || state.download_dir != download_dir
+                    || state.filename != filename =>
+            {
+                return Err(invalid_record(format!(
+                    "任务 {} 的运行期身份与数据库记录不一致",
+                    record.id
+                )));
+            }
+            Some(state)
+                if !matches!(
+                    database_status,
+                    DownloadTaskStatus::Verifying
+                        | DownloadTaskStatus::Succeeded
+                        | DownloadTaskStatus::Failed
+                        | DownloadTaskStatus::Cancelled
+                ) =>
+            {
                 (
-                    state.gid.clone(),
-                    state.url.clone(),
-                    state.dir.clone(),
-                    state.filename.clone(),
-                    public_status(state.status),
-                    state.total_length,
-                    state.completed_length,
+                    state.status,
+                    state.total_bytes,
+                    state.completed_bytes,
                     state.download_speed,
                 )
-            });
-
-        let (gid, url, download_dir, filename, status, total_length, completed_length, speed) =
-            match state {
-                Some(state) => state,
-                None => (
-                    record.gid.clone(),
-                    record_url(&record)?,
-                    record_download_dir(&record)?,
-                    record_filename(&record)?,
-                    status_from_record(&record.status).ok_or_else(|| {
-                        invalid_record(format!(
-                            "任务 {} 的数据库状态无效：{}",
-                            record.id, record.status
-                        ))
-                    })?,
-                    record.total_length.unwrap_or(0),
-                    record.completed_length.unwrap_or(0),
-                    record.download_speed.unwrap_or(0),
-                ),
-            };
+            }
+            _ => (
+                database_status,
+                database_total,
+                database_completed,
+                database_speed,
+            ),
+        };
+        if total_bytes.is_some_and(|total| completed_bytes > total) {
+            return Err(invalid_record(format!(
+                "任务 {} 的运行期已完成字节数大于总字节数",
+                record.id
+            )));
+        }
 
         Ok(Some(DownloadTaskSnapshot {
             task_id: record.id,
-            gid,
             url,
             download_dir,
             filename,
             status,
-            completed_bytes: non_negative_bytes(completed_length, "completed_length")?,
-            total_bytes: optional_non_negative_bytes(total_length, "total_length")?,
-            download_speed: non_negative_bytes(speed, "download_speed")?,
+            completed_bytes,
+            total_bytes,
+            download_speed,
             error: record.error,
-            final_path: record.final_path.map(PathBuf::from),
+            final_path,
             actual_sha256: record.actual_sha256,
         }))
     }
 
-    /// 为稳定下载任务写入完整模型身份。
+    /// 将模型仓库身份绑定到稳定下载任务。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     manager: &burncloud_download::DownloadManager,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let handle = manager
+    ///     .start_download("https://example.com/model.bin", "models", true)
+    ///     .await?;
+    /// manager
+    ///     .set_task_identity(
+    ///         handle.task_id,
+    ///         "org/model",
+    ///         "huggingface",
+    ///         "main",
+    ///         "default",
+    ///         "https://example.com/model.bin",
+    ///         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # 注意
+    ///
+    /// 相同身份的重复写入幂等成功；不同身份会返回错误。
     ///
     /// # Errors
     ///
-    /// 任务不存在、任务 GID 已被重试替换或数据库写入失败时返回错误。
+    /// 任务不存在、身份字段无效、任务状态不允许写入或数据库操作失败时返回错误。
     #[expect(
         clippy::too_many_arguments,
         reason = "下载身份字段必须显式逐项传递，保持数据库身份契约可审计"
@@ -263,14 +384,12 @@ impl DownloadManager {
         artifact_uri: &str,
         checksum: &str,
     ) -> Result<()> {
-        let snapshot = self
-            .get_task(task_id)
+        self.get_task(task_id)
             .await?
             .ok_or(DownloadError::TaskNotFound)?;
         self.db
             .set_identity(
                 task_id,
-                &snapshot.gid,
                 model,
                 source,
                 revision,
@@ -282,55 +401,118 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// 持久化摘要校验成功的下载终态。
+    /// 将处于 `Verifying` 的任务提交为摘要校验成功。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     manager: &burncloud_download::DownloadManager,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// manager
+    ///     .mark_task_verified(
+    ///         7,
+    ///         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # 注意
+    ///
+    /// 已成功且实际摘要相同的重复提交幂等成功，其他终态不会被覆盖。
     ///
     /// # Errors
     ///
-    /// 任务不存在、当前 GID 已过期或数据库更新失败时返回错误。
+    /// 任务不存在、状态不是 `Verifying`、摘要无效或数据库写入失败时返回错误。
     pub async fn mark_task_verified(&self, task_id: i64, actual_sha256: &str) -> Result<()> {
+        let _task_guard = self.task_lock.lock().await;
         let snapshot = self
             .get_task(task_id)
             .await?
             .ok_or(DownloadError::TaskNotFound)?;
-        self.db
-            .mark_verified(task_id, &snapshot.gid, actual_sha256)
-            .await?;
+        if snapshot.status == DownloadTaskStatus::Succeeded
+            && snapshot.actual_sha256.as_deref() == Some(actual_sha256)
+        {
+            self.db.mark_verified(task_id, actual_sha256).await?;
+            return Ok(());
+        }
+        if snapshot.status != DownloadTaskStatus::Verifying {
+            return Err(invalid_record(format!(
+                "任务 {task_id} 当前状态 {:?} 不允许提交摘要成功",
+                snapshot.status
+            )));
+        }
+        self.db.mark_verified(task_id, actual_sha256).await?;
         Ok(())
     }
 
-    /// 持久化摘要校验失败的下载终态。
+    /// 将处于 `Verifying` 的任务提交为摘要校验失败。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     manager: &burncloud_download::DownloadManager,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// manager
+    ///     .mark_task_verification_failed(7, None, "摘要不匹配")
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # 注意
+    ///
+    /// 此方法不删除文件；文件清理和重新下载由 Node preparation 负责。
     ///
     /// # Errors
     ///
-    /// 任务不存在、当前 GID 已过期或数据库更新失败时返回错误。
+    /// 任务不存在、状态不是 `Verifying`、字段无效或数据库写入失败时返回错误。
     pub async fn mark_task_verification_failed(
         &self,
         task_id: i64,
         actual_sha256: Option<&str>,
         error: &str,
     ) -> Result<()> {
+        let _task_guard = self.task_lock.lock().await;
         let snapshot = self
             .get_task(task_id)
             .await?
             .ok_or(DownloadError::TaskNotFound)?;
+        if snapshot.status != DownloadTaskStatus::Verifying {
+            return Err(invalid_record(format!(
+                "任务 {task_id} 当前状态 {:?} 不允许提交摘要失败",
+                snapshot.status
+            )));
+        }
         self.db
-            .mark_verification_failed(task_id, &snapshot.gid, actual_sha256, error)
+            .mark_verification_failed(task_id, actual_sha256, error)
             .await?;
         Ok(())
     }
 
-    /// 取消仍处于可取消状态的下载任务。
+    /// 取消仍处于可取消状态的下载任务并通知全部等待者。
     ///
     /// # 示例
     ///
-    /// 已取消任务可以重复调用并返回同一取消快照；成功、失败等终态不会被伪装成取消成功。
+    /// ```no_run
+    /// # async fn example(
+    /// #     manager: &burncloud_download::DownloadManager,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let snapshot = manager.cancel_task(7).await?;
+    /// assert_eq!(snapshot.status, burncloud_download::DownloadTaskStatus::Cancelled);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # 注意
     ///
-    /// aria2 移除与数据库持久化按固定顺序执行；持久化失败会返回补偿错误，调用方不得
-    /// 把它当作已取消处理。
+    /// 执行器取消先于数据库状态写入；持久化失败会返回补偿错误，调用方不得把它当作已取消。
     pub async fn cancel_task(&self, task_id: i64) -> Result<DownloadTaskSnapshot> {
         let _task_guard = self.task_lock.lock().await;
+        let _start_guard = self.start_lock.lock().await;
         let Some(snapshot) = self.get_task(task_id).await? else {
             return Err(DownloadError::TaskNotFound);
         };
@@ -347,34 +529,49 @@ impl DownloadManager {
             | DownloadTaskStatus::Verifying => {}
         }
 
-        let should_remove_aria2 = matches!(
+        let should_remove_executor = matches!(
             snapshot.status,
             DownloadTaskStatus::Queued | DownloadTaskStatus::Downloading
         );
-        if should_remove_aria2 {
-            let client = self.rpc_client()?;
-            if let Err(error) = client.remove(&snapshot.gid).await {
-                return Err(DownloadError::Aria2(error));
+        if should_remove_executor {
+            let executor_task_id = self
+                .task_states
+                .lock()
+                .await
+                .get(&task_id)
+                .map(|state| state.executor_task_id.clone())
+                .ok_or_else(|| executor_message("活动任务缺少运行期执行器映射"))?;
+            if let Err(error) = self
+                .executor
+                .rpc_client
+                .remove_task(&executor_task_id)
+                .await
+            {
+                tracing::error!(task_id, error = ?error, "取消 edl 下载任务失败");
+                return Err(error);
             }
+            tracing::info!(task_id, "edl 下载任务已取消");
         }
 
-        if let Err(error) = self
-            .db
-            .mark_cancelled(snapshot.task_id, &snapshot.gid)
-            .await
-        {
+        if let Err(error) = self.db.mark_cancelled(snapshot.task_id).await {
             return Err(DownloadError::Compensation {
                 operation: error.to_string(),
-                cleanup: if should_remove_aria2 {
-                    "aria2 任务已移除，无法自动恢复原任务".to_string()
+                cleanup: if should_remove_executor {
+                    "执行器任务已移除，无法自动恢复原任务".to_string()
                 } else {
-                    "无需移除 aria2 任务".to_string()
+                    "无需移除执行器任务".to_string()
                 },
             });
         }
 
-        let waiters = self.remove_monitor_state(task_id).await;
-        notify_cancelled_waiters(&snapshot.gid, waiters).await;
+        let waiters = self
+            .task_states
+            .lock()
+            .await
+            .remove(&task_id)
+            .map(|mut state| std::mem::take(&mut state.waiters))
+            .unwrap_or_default();
+        notify_cancelled_waiters(task_id, waiters).await;
         self.get_task(task_id)
             .await?
             .ok_or(DownloadError::TaskNotFound)
@@ -399,21 +596,28 @@ impl DownloadManager {
     ///
     /// # 注意
     ///
-    /// 等待复用监控器已有的通知通道；客户端 HTTP 连接断开不会影响后台任务。
+    /// 等待复用运行期任务状态中的通知通道；等待者关闭不会影响后台下载。
     pub async fn wait_for_task(&self, task_id: i64) -> Result<PathBuf> {
+        if task_id <= 0 {
+            return Err(invalid_record("下载任务 ID 必须为正数"));
+        }
         let receiver = {
             let _start_guard = self.start_lock.lock().await;
-            let mut states = self.monitor_states.lock().await;
-            if let Some(state) = states.values_mut().find(|state| state.db_id == task_id) {
-                let (sender, receiver) = oneshot::channel();
-                state.waiters.push(sender);
-                Some(receiver)
-            } else {
-                None
-            }
+            let mut states = self.task_states.lock().await;
+            states.get_mut(&task_id).and_then(|state| {
+                matches!(
+                    state.status,
+                    DownloadTaskStatus::Queued | DownloadTaskStatus::Downloading
+                )
+                .then(|| {
+                    let (sender, receiver) = oneshot::channel();
+                    state.waiters.push(sender);
+                    receiver
+                })
+            })
         };
         if let Some(receiver) = receiver {
-            return receive_result(receiver).await;
+            receive_result(receiver).await?;
         }
         let snapshot = self
             .get_task(task_id)
@@ -435,6 +639,100 @@ impl DownloadManager {
                 Err(DownloadError::NotificationClosed)
             }
         }
+    }
+
+    pub(super) async fn finish_task(
+        &self,
+        task_id: i64,
+        result: std::result::Result<PathBuf, DownloadError>,
+    ) -> Result<()> {
+        let _task_guard = self.task_lock.lock().await;
+        let (expected_path, retry_count, verification_required) = {
+            let states = self.task_states.lock().await;
+            let state = states
+                .get(&task_id)
+                .ok_or_else(|| invalid_record(format!("任务 {task_id} 不在运行期状态表中")))?;
+            if matches!(
+                state.status,
+                DownloadTaskStatus::Succeeded
+                    | DownloadTaskStatus::Failed
+                    | DownloadTaskStatus::Cancelled
+            ) {
+                return Err(invalid_record(format!(
+                    "任务 {task_id} 已处于终态 {:?}",
+                    state.status
+                )));
+            }
+            (
+                state.download_dir.join(&state.filename),
+                state.retry_count,
+                state.verification_required,
+            )
+        };
+
+        let notification = match result {
+            Ok(path) => {
+                if !path.is_absolute() || path != expected_path {
+                    return Err(invalid_record(format!(
+                        "任务 {task_id} 的最终路径与登记目标不一致"
+                    )));
+                }
+                let Some(path) = existing_database_file(&path.to_string_lossy()).await? else {
+                    return Err(DownloadError::Failed(
+                        "下载任务的最终文件不存在或不是普通文件".to_string(),
+                    ));
+                };
+                let file_length = tokio::fs::metadata(&path).await?.len();
+                let file_length = i64::try_from(file_length)
+                    .map_err(|_| invalid_record("下载文件大小超出数据库范围"))?;
+                self.db
+                    .mark_completed(
+                        task_id,
+                        &path.to_string_lossy(),
+                        file_length,
+                        file_length,
+                        verification_required,
+                    )
+                    .await?;
+                Ok(path)
+            }
+            Err(error) => {
+                self.db
+                    .mark_failed(task_id, i64::from(retry_count), &error.to_string())
+                    .await?;
+                Err(error)
+            }
+        };
+
+        let waiters = self
+            .task_states
+            .lock()
+            .await
+            .remove(&task_id)
+            .map(|mut state| std::mem::take(&mut state.waiters))
+            .unwrap_or_default();
+        for waiter in waiters {
+            let result = match &notification {
+                Ok(path) => Ok(path.clone()),
+                Err(error) => Err(error.to_string()),
+            };
+            if waiter.send(result).is_err() {
+                tracing::debug!(task_id, "下载任务等待者已关闭");
+            }
+        }
+
+        match notification {
+            Ok(_) => {
+                let status = if verification_required {
+                    "verifying"
+                } else {
+                    "succeeded"
+                };
+                tracing::info!(task_id, status, "下载任务已完成并通知等待者");
+            }
+            Err(_) => tracing::warn!(task_id, status = "failed", "下载任务失败并通知等待者"),
+        }
+        Ok(())
     }
 
     /// 下载 HTTP 或 HTTPS 资源，并在任务完成后返回最终文件路径。
@@ -564,20 +862,6 @@ impl DownloadManager {
         } else {
             Ok(None)
         }
-    }
-
-    async fn remove_monitor_state(&self, task_id: i64) -> Vec<DownloadWaiter> {
-        let mut states = self.monitor_states.lock().await;
-        let Some(gid) = states
-            .iter()
-            .find_map(|(gid, state)| (state.db_id == task_id).then(|| gid.clone()))
-        else {
-            return Vec::new();
-        };
-        states
-            .remove(&gid)
-            .map(|mut state| state.take_waiters())
-            .unwrap_or_default()
     }
 
     async fn restore_incomplete(&mut self) -> Result<()> {
@@ -729,12 +1013,12 @@ fn public_status(status: DownloadStatus) -> DownloadTaskStatus {
 
 pub(super) fn status_from_record(value: &str) -> Option<DownloadTaskStatus> {
     match value {
-        "pending" => Some(DownloadTaskStatus::Queued),
-        "active" | "waiting" | "paused" => Some(DownloadTaskStatus::Downloading),
-        "completed" | "complete" | "verifying" => Some(DownloadTaskStatus::Verifying),
+        "queued" => Some(DownloadTaskStatus::Queued),
+        "downloading" => Some(DownloadTaskStatus::Downloading),
+        "verifying" => Some(DownloadTaskStatus::Verifying),
         "succeeded" => Some(DownloadTaskStatus::Succeeded),
         "failed" => Some(DownloadTaskStatus::Failed),
-        "cancelled" | "canceled" | "removed" => Some(DownloadTaskStatus::Cancelled),
+        "cancelled" => Some(DownloadTaskStatus::Cancelled),
         _ => None,
     }
 }
@@ -753,50 +1037,58 @@ fn handle_from_record(record: &burncloud_database_sys::SysDownload) -> Result<Do
 }
 
 fn record_url(record: &burncloud_database_sys::SysDownload) -> Result<String> {
-    if let Some(url) = record.url.as_deref().filter(|url| !url.is_empty()) {
-        return Ok(url.to_string());
+    if record.url.trim().is_empty() {
+        return Err(invalid_record(format!("任务 {} 缺少有效 URL", record.id)));
     }
-    serde_json::from_str::<Vec<String>>(&record.uris)
-        .map_err(|error| invalid_record(format!("任务 {} 的 URI 数据无效：{error}", record.id)))?
-        .into_iter()
-        .next()
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| invalid_record(format!("任务 {} 缺少有效 URL", record.id)))
+    let url = url::Url::parse(&record.url)
+        .map_err(|error| invalid_record(format!("任务 {} 的 URL 无效：{error}", record.id)))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(invalid_record(format!(
+            "任务 {} 的 URL 协议或主机无效",
+            record.id
+        )));
+    }
+    Ok(record.url.clone())
 }
 
 fn record_download_dir(record: &burncloud_database_sys::SysDownload) -> Result<PathBuf> {
-    record
-        .download_dir
-        .as_deref()
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| invalid_record(format!("任务 {} 缺少下载目录", record.id)))
+    if record.download_dir.trim().is_empty() {
+        return Err(invalid_record(format!("任务 {} 缺少下载目录", record.id)));
+    }
+    let directory = PathBuf::from(&record.download_dir);
+    if !directory.is_absolute() {
+        return Err(invalid_record(format!(
+            "任务 {} 的下载目录不是绝对路径",
+            record.id
+        )));
+    }
+    Ok(directory)
 }
 
 fn record_filename(record: &burncloud_database_sys::SysDownload) -> Result<String> {
-    record
-        .filename
-        .as_deref()
-        .filter(|filename| !filename.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            record_url(record)
-                .ok()
-                .and_then(|url| extract_filename_from_url(&url))
-        })
-        .ok_or_else(|| invalid_record(format!("任务 {} 缺少有效文件名", record.id)))
+    if record.filename.trim().is_empty() {
+        return Err(invalid_record(format!("任务 {} 缺少有效文件名", record.id)));
+    }
+    let filename = sanitize_filename(&record.filename)
+        .map_err(|_| invalid_record(format!("任务 {} 的文件名无效", record.id)))?;
+    if filename != record.filename {
+        return Err(invalid_record(format!(
+            "任务 {} 的文件名未按跨平台规则清理",
+            record.id
+        )));
+    }
+    Ok(filename)
 }
 
 fn non_negative_bytes(value: i64, field: &str) -> Result<u64> {
     u64::try_from(value).map_err(|_| invalid_record(format!("任务字段 {field} 不能为负数")))
 }
 
-fn optional_non_negative_bytes(value: i64, field: &str) -> Result<Option<u64>> {
-    if value == 0 {
-        Ok(None)
-    } else {
-        non_negative_bytes(value, field).map(Some)
-    }
+fn valid_sha256(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 async fn final_path_from_snapshot(snapshot: &DownloadTaskSnapshot) -> Result<PathBuf> {
@@ -810,10 +1102,10 @@ async fn final_path_from_snapshot(snapshot: &DownloadTaskSnapshot) -> Result<Pat
         .ok_or_else(|| DownloadError::Failed("下载任务的最终文件路径无效".to_string()))
 }
 
-async fn notify_cancelled_waiters(gid: &str, waiters: Vec<DownloadWaiter>) {
+async fn notify_cancelled_waiters(task_id: i64, waiters: Vec<DownloadWaiter>) {
     for waiter in waiters {
         if waiter.send(Err("下载任务已取消".to_string())).is_err() {
-            tracing::debug!(gid = %gid, "下载调用方已停止等待");
+            tracing::debug!(task_id, "下载任务等待者已关闭");
         }
     }
 }
@@ -843,3 +1135,7 @@ async fn receive_result(
 #[cfg(test)]
 #[path = "../tests/support/model_artifact_reuse.rs"]
 mod model_artifact_reuse_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/task_lifecycle.rs"]
+mod task_lifecycle_tests;

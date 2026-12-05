@@ -2,7 +2,7 @@
 
 `DownloadManager` 管理模型等常规下载任务，通过 `edl` JSON-RPC 提交传输，并用稳定数据库 `task_id` 对外标识任务。本次增加的 Gitee llama.cpp 运行时传输是彼此独立的原生 HTTP 通道。
 
-`start_download(url, dir, verification_required)` 校验 HTTP(S) 来源和目标目录后创建或加入任务，立即返回 `DownloadTaskHandle`。相同规范化来源、目录和文件名的活动任务共享同一 `task_id`；句柄不暴露执行器任务 ID。`verification_required` 为 `true` 时，传输完成后任务进入 `Verifying`，由调用方提交摘要校验结果；普通 `download(url, dir)` 会等待任务并返回现存文件路径。
+`start_download(url, dir, verification_required)` 校验 HTTP(S) 来源和目标目录后创建或加入任务，立即返回 `DownloadTaskHandle`。相同规范化来源、目录和文件名的活动任务共享同一 `task_id`；句柄与 `DownloadTaskSnapshot` 均不暴露执行器任务 ID。`verification_required` 为 `true` 时，传输完成后任务进入 `Verifying`，由调用方提交摘要校验结果；普通 `download(url, dir)` 会等待任务并返回现存文件路径。
 
 ## 运行时归档下载
 

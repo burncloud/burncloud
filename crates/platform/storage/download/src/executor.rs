@@ -22,6 +22,16 @@ pub(super) struct ExecutorRuntime {
 }
 
 impl ExecutorRuntime {
+    #[cfg(test)]
+    pub(super) fn new_for_test(endpoint: Url) -> Result<Self, DownloadError> {
+        let rpc_client = EdlRpcClient::new(endpoint.clone())?;
+        Ok(Self {
+            child: Mutex::new(None),
+            rpc_client,
+            endpoint,
+        })
+    }
+
     pub(super) async fn start() -> Result<Self, DownloadError> {
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr().map(|address| address.port()))

@@ -70,17 +70,24 @@ pub struct DownloadTaskHandle {
 ///
 /// # 示例
 ///
-/// 快照只反映下载管理器已知的状态；摘要校验由上层服务完成。
+/// ```no_run
+/// # async fn example(
+/// #     manager: &burncloud_download::DownloadManager,
+/// # ) -> Result<(), burncloud_download::DownloadError> {
+/// if let Some(snapshot) = manager.get_task(7).await? {
+///     println!("task {}: {:?}", snapshot.task_id, snapshot.status);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// # 注意
 ///
-/// `download_dir` 和 `filename` 用于上层恢复任务身份，不应直接作为用户输入重新使用。
+/// 快照只包含稳定任务 ID 和下载业务状态，不包含执行器任务标识。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadTaskSnapshot {
     /// 下载数据库分配的稳定任务 ID。
     pub task_id: i64,
-    /// 当前执行器任务标识。
-    pub gid: String,
     /// 原始下载地址。
     pub url: String,
     /// 下载目录的规范化绝对路径。
