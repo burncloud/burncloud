@@ -422,7 +422,9 @@ impl ArtifactPreparer {
                         "文件读取失败后持久化校验失败状态失败"
                     );
                 }
-                return Err(error);
+                return Err(self
+                    .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
+                    .await);
             }
         };
         if first_verification.matches_expected {
@@ -435,7 +437,7 @@ impl ArtifactPreparer {
                 .await
             {
                 return Err(self
-                    .cleanup_after_persistence_failure(first_handle.task_id, &first_path, error)
+                    .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
                     .await);
             }
             return self.build_receipt(first_path, true);
@@ -451,7 +453,7 @@ impl ArtifactPreparer {
             .await
         {
             return Err(self
-                .cleanup_after_persistence_failure(first_handle.task_id, &first_path, error)
+                .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
                 .await);
         }
         self.remove_downloaded_file(first_handle.task_id, &first_path)
@@ -474,7 +476,9 @@ impl ArtifactPreparer {
                         "复验文件读取失败后持久化校验失败状态失败"
                     );
                 }
-                return Err(error);
+                return Err(self
+                    .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
+                    .await);
             }
         };
         if retry_verification.matches_expected {
@@ -487,7 +491,7 @@ impl ArtifactPreparer {
                 .await
             {
                 return Err(self
-                    .cleanup_after_persistence_failure(retry_handle.task_id, &retry_path, error)
+                    .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
                     .await);
             }
             return self.build_receipt(retry_path, true);
@@ -503,7 +507,7 @@ impl ArtifactPreparer {
             .await
         {
             return Err(self
-                .cleanup_after_persistence_failure(retry_handle.task_id, &retry_path, error)
+                .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
                 .await);
         }
         self.remove_downloaded_file(retry_handle.task_id, &retry_path)
@@ -526,16 +530,16 @@ impl ArtifactPreparer {
         }
     }
 
-    async fn cleanup_after_persistence_failure(
+    async fn cleanup_after_verification_error(
         &self,
         task_id: i64,
         path: &Path,
-        persistence_error: ArtifactPrepareError,
+        verification_error: ArtifactPrepareError,
     ) -> ArtifactPrepareError {
         match self.remove_downloaded_file(task_id, path).await {
-            Ok(()) => persistence_error,
+            Ok(()) => verification_error,
             Err(cleanup_error) => ArtifactPrepareError::PrepareFailed(format!(
-                "{persistence_error}; failed to remove artifact after verification persistence failure: {cleanup_error}"
+                "{verification_error}; failed to remove artifact after verification failure: {cleanup_error}"
             )),
         }
     }

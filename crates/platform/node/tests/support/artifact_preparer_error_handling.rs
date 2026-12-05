@@ -60,12 +60,36 @@ async fn verification_persistence_error_is_preserved_after_file_cleanup(
     let preparer = ArtifactPreparer::new();
     let error = ArtifactPrepareError::PrepareFailed("database write failed".to_string());
     let result = preparer
-        .cleanup_after_persistence_failure(17, &path, error)
+        .cleanup_after_verification_error(17, &path, error)
         .await;
 
     assert_eq!(
         result,
         ArtifactPrepareError::PrepareFailed("database write failed".to_string())
+    );
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn verification_read_error_is_preserved_after_file_cleanup(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "burncloud-artifact-read-error-{}-{timestamp}.bin",
+        std::process::id()
+    ));
+    tokio::fs::write(&path, b"unverified artifact").await?;
+
+    let preparer = ArtifactPreparer::new();
+    let error = ArtifactPrepareError::PrepareFailed("file read failed".to_string());
+    let result = preparer
+        .cleanup_after_verification_error(18, &path, error)
+        .await;
+
+    assert_eq!(
+        result,
+        ArtifactPrepareError::PrepareFailed("file read failed".to_string())
     );
     assert!(!path.exists());
     Ok(())

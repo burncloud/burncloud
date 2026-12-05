@@ -46,3 +46,5 @@
 - `cargo fmt --all`、`cargo clippy --workspace --all-targets -j 2`：通过；Clippy 保留下载模块与 `prepare_with_manager` 的既有复杂度警告。
 - `cargo test --workspace -j 2`：失败于 3 个 Node 真实 `edl` 下载用例。两个用例复用了 `edl` 默认下载目录中指向先前构建目录的状态文件，导致最终路径不一致；摘要重试用例报告临时文件重命名失败，并且测试数据库清理由于连接仍占用而失败。其余 Node 单测 31 项通过。
 - 平台核对：本机 Windows 稳定用例与管理器生命周期通过；工作流包含 Ubuntu、Windows、macOS 矩阵。远程真实下载用例被工作流过滤，Linux / macOS 实机结果尚未取得，因此不据此宣称三平台真实下载已验证。
+- 复审修复：摘要文件打开或读取失败时，先尽力持久化失败状态，再删除未验证文件并返回原始准备错误；删除失败时把清理错误附加到返回错误。新增独立回归用例覆盖验证错误后的文件清理。
+- 本轮检查：`cargo fmt --all` 与 `cargo clippy --workspace --all-targets -j 2` 通过；`cargo test -p burncloud-node-runtime --lib -j 2` 为 32 项通过、3 项真实 `edl` 下载失败。失败分别为默认下载目录中的旧任务路径、`failed to rename temp file`，并伴随测试数据库文件仍被占用；新增读取失败清理回归用例通过。Linux / macOS 仍待远端矩阵实际运行确认。
