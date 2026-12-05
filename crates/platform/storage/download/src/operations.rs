@@ -76,7 +76,28 @@ impl DownloadManager {
         Ok(manager)
     }
 
-    async fn shutdown(&mut self) -> Result<()> {
+    /// 关闭监控循环、JSON-RPC 客户端与 edl 子进程。
+    ///
+    /// 重复调用安全；若某一步失败会返回 `DownloadError`，保留仍需重试的资源句柄。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_download::DownloadError> {
+    /// let mut manager = burncloud_download::DownloadManager::new().await?;
+    /// manager.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # 错误
+    ///
+    /// 监控循环等待、JSON-RPC 关闭或子进程终止 / 回收失败时返回错误。
+    ///
+    /// # 注意
+    ///
+    /// 调用方应在不再提交下载任务时关闭管理器；关闭会取消并等待监控循环。
+    pub async fn shutdown(&mut self) -> Result<()> {
         self.cancellation.cancel();
         let monitor_result = match self.monitor.take() {
             Some(monitor) => monitor
@@ -104,6 +125,32 @@ impl DownloadManager {
             tracing::error!(error = ?error, "关闭下载管理器失败");
         }
         result
+    }
+
+    /// 查询 edl 子进程是否仍在运行。
+    ///
+    /// 已退出的子进程会在查询时回收；句柄已回收时返回 `false`。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), burncloud_download::DownloadError> {
+    /// let manager = burncloud_download::DownloadManager::new().await?;
+    /// let running = manager.is_executor_running().await?;
+    /// # let _ = running;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # 错误
+    ///
+    /// 操作系统无法读取子进程状态时返回 `DownloadError::Executor`。
+    ///
+    /// # 注意
+    ///
+    /// 此查询只检查当前子进程，不会启动或重启执行器。
+    pub async fn is_executor_running(&self) -> Result<bool> {
+        self.executor.is_child_running().await
     }
 
     /// 创建或复用下载任务，并在任务登记后立即返回。
@@ -1021,3 +1068,7 @@ mod model_artifact_reuse_tests;
 #[cfg(test)]
 #[path = "../tests/support/task_lifecycle.rs"]
 mod task_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/manager_shutdown.rs"]
+mod manager_shutdown_tests;

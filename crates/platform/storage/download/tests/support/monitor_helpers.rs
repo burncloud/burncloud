@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "JSON-RPC 测试夹具需要构造动态协议响应"
+)]
+
 use super::*;
 use mockito::Matcher;
 use serde_json::{json, Value};

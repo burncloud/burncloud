@@ -14,3 +14,13 @@ fn requested_manager_entry_points_are_exposed() {
     let _snapshot = std::mem::size_of::<DownloadTaskSnapshot>();
     let _status = DownloadTaskStatus::Queued;
 }
+
+#[test]
+fn manager_shutdown_is_exposed_across_crates() {
+    let _shutdown = DownloadManager::shutdown;
+}
+
+#[test]
+fn executor_status_is_exposed_across_crates() {
+    let _is_executor_running = DownloadManager::is_executor_running;
+}

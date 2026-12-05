@@ -4,6 +4,20 @@
 
 `start_download(url, dir, verification_required)` 校验 HTTP(S) 来源和目标目录后创建或加入任务，立即返回 `DownloadTaskHandle`。相同规范化来源、目录和文件名的活动任务共享同一 `task_id`；句柄与 `DownloadTaskSnapshot` 均不暴露执行器任务 ID。`verification_required` 为 `true` 时，传输完成后任务进入 `Verifying`，由调用方提交摘要校验结果；普通 `download(url, dir)` 会等待任务并返回现存文件路径。
 
+## 管理器生命周期
+
+`is_executor_running().await` 查询 edl 子进程状态；发现子进程已退出时会回收其句柄，后续查询返回 `false`。调用 `shutdown().await` 会取消并等待监控循环、关闭 JSON-RPC，再终止并回收子进程。重复关闭安全；终止失败时保留子进程句柄，以便再次关闭或查询状态。
+
+```rust,no_run
+# async fn example() -> Result<(), burncloud_download::DownloadError> {
+let mut manager = burncloud_download::DownloadManager::new().await?;
+if manager.is_executor_running().await? {
+    manager.shutdown().await?;
+}
+# Ok(())
+# }
+```
+
 ## 运行时归档下载
 
 - `download_runtime_archive` 只接受服务端 manifest 中四个已登记目标的固定归档身份，并使用固定 Release 标签 `b12757` 生成 Gitee 附件地址；调用方不能提交 URL、commit 或重定向目标。HTTP 重定向只允许 HTTPS Gitee 附件主机上的匹配文件路径，并限制为两跳。

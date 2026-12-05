@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "edl JSON-RPC 协议边界需要动态 JSON 值"
+)]
+
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
@@ -94,6 +99,24 @@ impl ExecutorRuntime {
         }
     }
 
+    pub(super) async fn is_child_running(&self) -> Result<bool, DownloadError> {
+        let mut child = self.child.lock().await;
+        let Some(process) = child.as_mut() else {
+            return Ok(false);
+        };
+        let status = process
+            .try_wait()
+            .map_err(|error| executor_error("读取 edl 子进程状态失败", error))?;
+        if let Some(status) = status {
+            // try_wait 已回收退出状态，移除句柄以保持后续查询幂等。
+            child.take();
+            tracing::info!(status = %status, "edl 子进程已退出并回收");
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
     pub(super) fn terminate_now(&self) {
         if let Err(error) = self.rpc_client.close() {
             tracing::error!(error = ?error, "Drop 兜底关闭 edl JSON-RPC 失败");
@@ -156,17 +179,27 @@ impl ExecutorRuntime {
 
     async fn stop_child(&self) -> Result<(), DownloadError> {
         let mut child = self.child.lock().await;
-        let Some(mut process) = child.take() else {
+        let Some(process) = child.as_mut() else {
             return Ok(());
         };
-        match process.try_wait() {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => process
-                .kill()
-                .await
-                .map_err(|error| executor_error("终止 edl 子进程失败", error)),
-            Err(error) => Err(executor_error("读取 edl 子进程状态失败", error)),
+        let status = process
+            .try_wait()
+            .map_err(|error| executor_error("读取 edl 子进程状态失败", error))?;
+        if let Some(status) = status {
+            child.take();
+            tracing::info!(status = %status, "edl 子进程已退出并回收");
+            return Ok(());
         }
+
+        process
+            .start_kill()
+            .map_err(|error| executor_error("终止 edl 子进程失败", error))?;
+        process
+            .wait()
+            .await
+            .map_err(|error| executor_error("回收 edl 子进程失败", error))?;
+        child.take();
+        Ok(())
     }
 }
 
