@@ -14,6 +14,7 @@ fn task_state(status: DownloadTaskStatus) -> TaskRuntimeState {
         total_bytes: None,
         completed_bytes: 0,
         download_speed: 0,
+        last_progress_at: std::time::Instant::now(),
         waiters: Vec::new(),
     }
 }

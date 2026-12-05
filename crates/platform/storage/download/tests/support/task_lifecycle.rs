@@ -42,7 +42,7 @@ fn test_manager(
         db: Arc::new(db),
         task_states: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         start_lock: tokio::sync::Mutex::new(()),
-        task_lock: tokio::sync::Mutex::new(()),
+        task_lock: Arc::new(tokio::sync::Mutex::new(())),
         cancellation: Default::default(),
         monitor: None,
     })
@@ -67,6 +67,7 @@ fn runtime_state(
         total_bytes: Some(10),
         completed_bytes: 5,
         download_speed: 2,
+        last_progress_at: std::time::Instant::now(),
         waiters: Vec::new(),
     }
 }

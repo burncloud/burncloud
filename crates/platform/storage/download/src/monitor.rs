@@ -1,65 +1,104 @@
+use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use burncloud_database_sys::DownloadDB;
-use burncloud_download_aria2::{Aria2Manager, Aria2RpcClient, DownloadOptions};
+use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DownloadError, Result};
-use crate::manager::{DownloadStatus, MonitorState};
-use crate::utils::existing_database_file;
+use crate::executor::ExecutorRuntime;
+use crate::manager::{DownloadTaskStatus, TaskRuntimeState, MAX_RETRIES};
+use crate::operations::settle_task;
 
-pub(super) async fn lifecycle_monitor_loop(
-    executor: Arc<crate::executor::ExecutorRuntime>,
-    cancellation: CancellationToken,
-) {
-    let mut ticker = interval(Duration::from_secs(1));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    tracing::info!(endpoint = %executor.endpoint, "edl 生命周期监控循环已启动");
-
-    loop {
-        tokio::select! {
-            _ = cancellation.cancelled() => break,
-            _ = ticker.tick() => {
-                if let Err(error) = executor.rpc_client.get_global_stat().await {
-                    tracing::error!(
-                        endpoint = %executor.endpoint,
-                        error = ?error,
-                        "edl JSON-RPC 健康检查失败，监控循环退出"
-                    );
-                    break;
-                }
-            }
-        }
-    }
-
-    tracing::info!("edl 生命周期监控循环已退出");
-}
+const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) async fn monitor_loop(
-    aria2: Arc<Aria2Manager>,
-    db: Arc<DownloadDB>,
-    states: Arc<Mutex<std::collections::HashMap<String, MonitorState>>>,
+    executor: Arc<ExecutorRuntime>,
+    db: Arc<burncloud_database_sys::DownloadDB>,
+    states: Arc<Mutex<std::collections::HashMap<i64, TaskRuntimeState>>>,
+    task_lock: Arc<Mutex<()>>,
     cancellation: CancellationToken,
 ) {
-    let mut ticker = interval(Duration::from_millis(250));
+    let mut ticker = interval(MONITOR_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tracing::info!("edl 下载任务监控循环已启动");
 
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => break,
             _ = ticker.tick() => {
-                let gids = states.lock().await.keys().cloned().collect::<Vec<_>>();
-                for gid in gids {
+                let tasks = {
+                    let states = states.lock().await;
+                    states
+                        .iter()
+                        .filter(|(_, state)| !is_terminal(state.status))
+                        .map(|(task_id, state)| (*task_id, state.executor_task_id.clone()))
+                        .collect::<Vec<_>>()
+                };
+                for (task_id, executor_task_id) in tasks {
                     tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        result = monitor_task(&aria2, &db, &states, &gid) => {
-                            if let Err(error) = result {
-                                tracing::error!(gid = %gid, error = %error, "下载监控操作失败");
-                                finish_failed(&db, &states, &gid, format!("下载监控操作失败：{error}")).await;
+                        _ = cancellation.cancelled() => break,
+                        result = monitor_task(
+                            &executor,
+                            &db,
+                            &states,
+                            &task_lock,
+                            task_id,
+                            &executor_task_id,
+                        ) => {
+                            match result {
+                                Ok(()) => {}
+                                Err(error) if is_missing_executor_task(&error) => {
+                                    tracing::warn!(
+                                        task_id,
+                                        executor_task_id = %executor_task_id,
+                                        error = ?error,
+                                        "edl 任务已不存在，提交失败结算"
+                                    );
+                                    if let Err(settlement_error) = settle_task(
+                                        &task_lock,
+                                        &db,
+                                        &states,
+                                        task_id,
+                                        Err(error),
+                                    ).await {
+                                        tracing::error!(
+                                            task_id,
+                                            error = ?settlement_error,
+                                            "edl 缺失任务结算失败"
+                                        );
+                                    }
+                                }
+                                Err(error) if is_transient_executor_error(&error) => tracing::warn!(
+                                    task_id,
+                                    executor_task_id = %executor_task_id,
+                                    error = ?error,
+                                    "查询 edl 任务失败，将在下一轮重试查询"
+                                ),
+                                Err(error) => {
+                                    tracing::error!(
+                                        task_id,
+                                        executor_task_id = %executor_task_id,
+                                        error = ?error,
+                                        "edl 任务响应无效或状态更新失败，提交失败结算"
+                                    );
+                                    if let Err(settlement_error) = settle_task(
+                                        &task_lock,
+                                        &db,
+                                        &states,
+                                        task_id,
+                                        Err(error),
+                                    ).await {
+                                        tracing::error!(
+                                            task_id,
+                                            error = ?settlement_error,
+                                            "edl 任务错误结算失败"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -67,466 +106,678 @@ pub(super) async fn monitor_loop(
             }
         }
     }
+
+    tracing::info!("edl 下载任务监控循环已退出");
 }
 
 async fn monitor_task(
-    aria2: &Aria2Manager,
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
+    executor: &ExecutorRuntime,
+    db: &burncloud_database_sys::DownloadDB,
+    states: &Mutex<std::collections::HashMap<i64, TaskRuntimeState>>,
+    task_lock: &Mutex<()>,
+    task_id: i64,
+    executor_task_id: &str,
 ) -> Result<()> {
-    let client = aria2.create_rpc_client().ok_or_else(|| {
-        DownloadError::Aria2(burncloud_download_aria2::Aria2Error::RpcError(
-            "aria2 RPC 客户端未就绪".to_string(),
-        ))
-    })?;
-    let status = client.tell_status(gid).await?;
-    let task_status = match DownloadStatus::from_aria2(&status.status) {
-        Some(status) => status,
-        None => {
-            finish_failed(
-                db,
-                states,
-                gid,
-                format!("aria2 返回未知任务状态：{}", status.status),
-            )
-            .await;
+    let value = executor.rpc_client.task_status(executor_task_id).await?;
+    let task: ExecutorTaskStatus = serde_json::from_value(value)
+        .map_err(|error| invalid_executor_record(format!("无法解析 edl 任务状态：{error}")))?;
+    let status = ExecutorStatus::parse(&task.status)
+        .ok_or_else(|| invalid_executor_record(format!("edl 返回未知任务状态：{}", task.status)))?;
+    let completed_bytes = task.downloaded_bytes()?;
+    let snapshot = {
+        let states = states.lock().await;
+        let Some(state) = states.get(&task_id) else {
+            return Ok(());
+        };
+        if state.executor_task_id != executor_task_id || is_terminal(state.status) {
             return Ok(());
         }
+        TaskMonitorSnapshot::from_state(task_id, state)
     };
-    let Some(snapshot) = snapshot(states, gid).await else {
-        return Ok(());
-    };
-    let (incoming_total, incoming_completed, download_speed) = match (
-        parse_length(&status.total_length, "totalLength"),
-        parse_length(&status.completed_length, "completedLength"),
-        parse_length(&status.download_speed, "downloadSpeed"),
-    ) {
-        (Ok(total), Ok(completed), Ok(speed)) => (total, completed, speed),
-        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-            finish_failed(db, states, gid, error.to_string()).await;
-            return Ok(());
-        }
-    };
-    let (total_length, completed_length) = normalize_progress(
-        snapshot.total_length,
-        snapshot.completed_length,
-        incoming_total,
-        incoming_completed,
-    );
 
-    match task_status {
-        DownloadStatus::Completed => {
-            let final_size = total_length.max(completed_length);
-            complete_task(&client, db, states, gid, snapshot, (final_size, final_size)).await
+    validate_executor_target(&task, executor_task_id, &snapshot)?;
+    match status {
+        ExecutorStatus::Error => {
+            let error = task
+                .error_message
+                .as_deref()
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("edl 下载任务失败");
+            if snapshot.retry_count < MAX_RETRIES && is_retryable_error(error) {
+                match retry_task(executor, db, states, task_lock, &snapshot, &task).await {
+                    Ok(()) => Ok(()),
+                    Err(retry_error) => {
+                        tracing::error!(
+                            task_id,
+                            retry = snapshot.retry_count + 1,
+                            error_chain = %error_chain_for_log(&retry_error),
+                            "edl 下载任务重试失败"
+                        );
+                        settle_task(task_lock, db, states, task_id, Err(retry_error)).await
+                    }
+                }
+            } else {
+                settle_task(
+                    task_lock,
+                    db,
+                    states,
+                    task_id,
+                    Err(DownloadError::Failed(error.to_string())),
+                )
+                .await
+            }
         }
-        DownloadStatus::Failed => handle_failed(aria2, db, states, gid, &status, snapshot).await,
-        DownloadStatus::Cancelled => {
-            db.mark_cancelled(snapshot.db_id, gid).await?;
-            finish_cancelled(states, gid).await;
-            Ok(())
-        }
-        DownloadStatus::Pending
-        | DownloadStatus::Active
-        | DownloadStatus::Waiting
-        | DownloadStatus::Paused => {
-            update_progress(
+        ExecutorStatus::Completed => {
+            persist_progress(
                 db,
                 states,
-                gid,
+                task_lock,
                 &snapshot,
-                task_status,
-                (total_length, completed_length, download_speed),
+                DownloadTaskStatus::Downloading,
+                known_total(task.total_size),
+                completed_bytes,
+            )
+            .await?;
+            settle_task(task_lock, db, states, task_id, Ok(task.file_path)).await
+        }
+        ExecutorStatus::Pending | ExecutorStatus::Downloading | ExecutorStatus::Paused => {
+            let status = match status {
+                ExecutorStatus::Pending if snapshot.status == DownloadTaskStatus::Queued => {
+                    DownloadTaskStatus::Queued
+                }
+                _ => DownloadTaskStatus::Downloading,
+            };
+            persist_progress(
+                db,
+                states,
+                task_lock,
+                &snapshot,
+                status,
+                known_total(task.total_size),
+                completed_bytes,
             )
             .await
         }
     }
 }
 
-async fn resolve_completed_file_path(
-    snapshot: &TaskSnapshot,
-    reported_path: &str,
-) -> std::result::Result<PathBuf, String> {
-    let snapshot_dir = normalize_aria2_path(&snapshot.dir.to_string_lossy());
-    let reported_path = normalize_aria2_path(reported_path);
-    if !reported_path.starts_with(&snapshot_dir) {
-        return Err(format!(
-            "aria2 返回的文件路径超出下载目录：{}",
-            reported_path.display()
-        ));
-    }
-
-    let expected_path = snapshot_dir.join(&snapshot.filename);
-    let reported_filename = reported_path.file_name().and_then(|name| name.to_str());
-    let candidates = if reported_path == expected_path {
-        vec![reported_path]
-    } else if reported_filename == Some(snapshot.filename.as_str()) {
-        // 只有文件名与数据库任务一致时才允许用规范化目录拼接路径兜底，避免误认其他下载文件。
-        vec![reported_path, expected_path]
-    } else {
-        vec![reported_path]
-    };
-    let mut last_not_found = None;
-    for candidate in candidates {
-        for attempt in 0..3 {
-            match tokio::fs::metadata(&candidate).await {
-                Ok(metadata) if metadata.is_file() => return Ok(candidate),
-                Ok(_) => return Err(format!("下载目标不是文件：{}", candidate.display())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    last_not_found = Some(error);
-                    break;
-                }
-                Err(error) => {
-                    return Err(format!("读取下载文件信息失败：{error}"));
-                }
-            }
-        }
-    }
-
-    let error = last_not_found
-        .map(|error| error.to_string())
-        .unwrap_or_else(|| "文件路径不存在".to_string());
-    Err(format!("读取下载文件信息失败：{error}"))
-}
-
-struct TaskSnapshot {
-    db_id: i64,
-    url: String,
-    dir: PathBuf,
-    filename: String,
-    retry_count: u8,
-    max_retries: u8,
-    status: DownloadStatus,
-    total_length: i64,
-    completed_length: i64,
-    download_speed: i64,
-}
-
-async fn snapshot(
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-) -> Option<TaskSnapshot> {
-    let states = states.lock().await;
-    let state = states.get(gid)?;
-    Some(TaskSnapshot {
-        db_id: state.db_id,
-        url: state.url.clone(),
-        dir: state.dir.clone(),
-        filename: state.filename.clone(),
-        retry_count: state.retry_count,
-        max_retries: state.max_retries,
-        status: state.status,
-        total_length: state.total_length,
-        completed_length: state.completed_length,
-        download_speed: state.download_speed,
-    })
-}
-
-async fn complete_task(
-    client: &Aria2RpcClient,
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-    snapshot: TaskSnapshot,
-    size: (i64, i64),
+async fn persist_progress(
+    db: &burncloud_database_sys::DownloadDB,
+    states: &Mutex<std::collections::HashMap<i64, TaskRuntimeState>>,
+    task_lock: &Mutex<()>,
+    snapshot: &TaskMonitorSnapshot,
+    status: DownloadTaskStatus,
+    total_bytes: Option<u64>,
+    completed_bytes: u64,
 ) -> Result<()> {
-    let files = client.get_files(gid).await?;
-    let Some(file) = files.first() else {
-        finish_failed(db, states, gid, "aria2 完成任务未返回文件信息".to_string()).await;
+    let _task_guard = task_lock.lock().await;
+    let mut states = states.lock().await;
+    let Some(state) = states.get_mut(&snapshot.task_id) else {
         return Ok(());
     };
-    let final_path = match resolve_completed_file_path(&snapshot, &file.path).await {
-        Ok(path) => path,
-        Err(error) => {
-            finish_failed(db, states, gid, error).await;
-            return Ok(());
-        }
-    };
-    let final_path_text = final_path.to_string_lossy().into_owned();
-    if let Err(error) = db
-        .mark_completed(snapshot.db_id, gid, &final_path_text, size.0, size.1)
-        .await
+    if state.executor_task_id != snapshot.executor_task_id || is_terminal(state.status) {
+        return Ok(());
+    }
+    if completed_bytes < state.completed_bytes
+        || total_bytes.is_some_and(|total| completed_bytes > total)
     {
-        finish_failed(db, states, gid, format!("持久化下载完成状态失败：{error}")).await;
-        return Ok(());
+        return Err(invalid_executor_record(format!(
+            "edl 任务 {} 的进度与已观察记录不一致",
+            snapshot.executor_task_id
+        )));
     }
-    let record = match db.get_by_gid(gid).await {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            finish_failed(
-                db,
-                states,
-                gid,
-                "数据库中找不到已完成的下载记录".to_string(),
-            )
-            .await;
-            return Ok(());
-        }
-        Err(error) => {
-            finish_failed(
-                db,
-                states,
-                gid,
-                format!("读取已完成的下载记录失败：{error}"),
-            )
-            .await;
-            return Ok(());
-        }
-    };
-    let database_path = match record.final_path.as_deref() {
-        Some(path) => match existing_database_file(path).await {
-            Ok(Some(path)) => path,
-            Ok(None) => {
-                finish_failed(
-                    db,
-                    states,
-                    gid,
-                    "数据库记录中的下载路径不是现存的绝对文件路径".to_string(),
-                )
-                .await;
-                return Ok(());
-            }
-            Err(error) => {
-                finish_failed(db, states, gid, error.to_string()).await;
-                return Ok(());
-            }
-        },
-        None => {
-            finish_failed(
-                db,
-                states,
-                gid,
-                "已完成的下载记录缺少最终文件路径".to_string(),
-            )
-            .await;
-            return Ok(());
-        }
-    };
-    let waiters = take_waiters(states, gid).await;
-    notify_waiters(gid, waiters, Ok(database_path)).await;
-    Ok(())
-}
 
-async fn handle_failed(
-    aria2: &Aria2Manager,
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-    status: &burncloud_download_aria2::DownloadStatus,
-    snapshot: TaskSnapshot,
-) -> Result<()> {
-    let error = status.error_message.clone().unwrap_or_else(|| {
-        format!(
-            "aria2 errorCode={}",
-            status.error_code.as_deref().unwrap_or("unknown")
+    let progress_changed = state.status != status
+        || state.total_bytes != total_bytes
+        || state.completed_bytes != completed_bytes;
+    let now = Instant::now();
+    let elapsed_ms = now
+        .saturating_duration_since(state.last_progress_at)
+        .as_millis()
+        .max(1);
+    let byte_delta = completed_bytes.saturating_sub(state.completed_bytes);
+    let speed = u64::try_from(u128::from(byte_delta).saturating_mul(1_000) / elapsed_ms)
+        .unwrap_or(u64::MAX);
+
+    if progress_changed {
+        db.update_task_progress(
+            snapshot.task_id,
+            database_status(status),
+            (
+                database_bytes(total_bytes.unwrap_or(0))?,
+                database_bytes(completed_bytes)?,
+                database_bytes(speed)?,
+            ),
         )
-    });
-    if snapshot.retry_count < snapshot.max_retries
-        && is_retryable_error(status.error_code.as_deref())
-    {
-        if let Err(error) = retry_task(aria2, db, states, gid, &snapshot).await {
-            finish_failed(db, states, gid, error).await;
-        }
-    } else {
-        finish_failed(db, states, gid, error).await;
-    }
-    Ok(())
-}
-
-async fn update_progress(
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-    snapshot: &TaskSnapshot,
-    status: DownloadStatus,
-    progress: (i64, i64, i64),
-) -> Result<()> {
-    let (total_length, completed_length) = normalize_progress(
-        snapshot.total_length,
-        snapshot.completed_length,
-        progress.0,
-        progress.1,
-    );
-    let progress = (total_length, completed_length, progress.2);
-    if snapshot.status == status
-        && snapshot.total_length == progress.0
-        && snapshot.completed_length == progress.1
-        && snapshot.download_speed == progress.2
-    {
-        return Ok(());
-    }
-    db.update_task_progress(snapshot.db_id, gid, status.as_str(), progress)
         .await?;
-    if let Some(state) = states.lock().await.get_mut(gid) {
-        state.update_progress(status, progress.0, progress.1, progress.2);
+        tracing::debug!(
+            task_id = snapshot.task_id,
+            status = database_status(status),
+            completed_bytes,
+            total_bytes,
+            "edl 下载进度已更新"
+        );
     }
+    state.status = status;
+    state.total_bytes = total_bytes;
+    state.completed_bytes = completed_bytes;
+    state.download_speed = speed;
+    state.last_progress_at = now;
     Ok(())
 }
 
 async fn retry_task(
-    aria2: &Aria2Manager,
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    old_gid: &str,
-    snapshot: &TaskSnapshot,
-) -> std::result::Result<(), String> {
-    let client = aria2
-        .create_rpc_client()
-        .ok_or_else(|| "aria2 RPC 客户端未就绪".to_string())?;
-    client
-        .remove(old_gid)
-        .await
-        .map_err(|error| format!("移除旧 aria2 任务失败：{error}"))?;
-    let directory = snapshot.dir.to_string_lossy().into_owned();
-    let outcome = client
-        .add_uri(
-            vec![snapshot.url.clone()],
-            Some(retry_options(&directory, &snapshot.filename)),
+    executor: &ExecutorRuntime,
+    db: &burncloud_database_sys::DownloadDB,
+    states: &Mutex<std::collections::HashMap<i64, TaskRuntimeState>>,
+    task_lock: &Mutex<()>,
+    snapshot: &TaskMonitorSnapshot,
+    failed_task: &ExecutorTaskStatus,
+) -> Result<()> {
+    let _task_guard = task_lock.lock().await;
+    {
+        let states = states.lock().await;
+        let Some(state) = states.get(&snapshot.task_id) else {
+            return Ok(());
+        };
+        if state.executor_task_id != snapshot.executor_task_id
+            || is_terminal(state.status)
+            || state.retry_count != snapshot.retry_count
+        {
+            return Ok(());
+        }
+    }
+
+    let resume_candidate = checkpoint_is_valid(failed_task, snapshot).await;
+    let mut old_task_removed = false;
+    if !resume_candidate {
+        tracing::warn!(
+            task_id = snapshot.task_id,
+            retry = snapshot.retry_count + 1,
+            "edl 检查点未通过来源、目标或偏移校验，将清理后从头重试"
+        );
+        executor
+            .rpc_client
+            .remove_task(&snapshot.executor_task_id)
+            .await?;
+        old_task_removed = true;
+    }
+
+    let target = snapshot.download_dir.join(&snapshot.filename);
+    let mut new_executor_task_id = executor
+        .rpc_client
+        .add_uri(&snapshot.url, &target.to_string_lossy())
+        .await?;
+    let mut new_task = match read_executor_task(executor, &new_executor_task_id).await {
+        Ok(task) => task,
+        Err(error) => {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+    };
+    if let Err(error) = validate_executor_target(&new_task, &new_executor_task_id, snapshot) {
+        return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+    }
+
+    if resume_candidate
+        && new_executor_task_id == snapshot.executor_task_id
+        && !resumed_checkpoint_is_valid(&new_task, snapshot, failed_task).await
+    {
+        tracing::warn!(
+            task_id = snapshot.task_id,
+            retry = snapshot.retry_count + 1,
+            "edl 未确认原检查点，清理该重试并从头开始"
+        );
+        executor
+            .rpc_client
+            .remove_task(&new_executor_task_id)
+            .await?;
+        old_task_removed = true;
+        new_executor_task_id = executor
+            .rpc_client
+            .add_uri(&snapshot.url, &target.to_string_lossy())
+            .await?;
+        new_task = match read_executor_task(executor, &new_executor_task_id).await {
+            Ok(task) => task,
+            Err(error) => {
+                return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+            }
+        };
+        if let Err(error) = validate_executor_target(&new_task, &new_executor_task_id, snapshot) {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+        if new_executor_task_id == snapshot.executor_task_id {
+            let cleanup = executor.rpc_client.remove_task(&new_executor_task_id).await;
+            return Err(match cleanup {
+                Ok(()) => invalid_executor_record("清理 edl 检查点后仍复用了旧任务 ID"),
+                Err(cleanup) => DownloadError::Compensation {
+                    operation: "清理 edl 检查点后仍复用了旧任务 ID".to_string(),
+                    cleanup: cleanup.to_string(),
+                },
+            });
+        }
+    }
+    if !resume_candidate && new_executor_task_id == snapshot.executor_task_id {
+        executor
+            .rpc_client
+            .remove_task(&new_executor_task_id)
+            .await?;
+        old_task_removed = true;
+        new_executor_task_id = executor
+            .rpc_client
+            .add_uri(&snapshot.url, &target.to_string_lossy())
+            .await?;
+        new_task = match read_executor_task(executor, &new_executor_task_id).await {
+            Ok(task) => task,
+            Err(error) => {
+                return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+            }
+        };
+        if let Err(error) = validate_executor_target(&new_task, &new_executor_task_id, snapshot) {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+        if new_executor_task_id == snapshot.executor_task_id {
+            let cleanup = executor.rpc_client.remove_task(&new_executor_task_id).await;
+            return Err(match cleanup {
+                Ok(()) => invalid_executor_record("从头重试仍复用了旧执行器任务 ID"),
+                Err(cleanup) => DownloadError::Compensation {
+                    operation: "从头重试仍复用了旧执行器任务 ID".to_string(),
+                    cleanup: cleanup.to_string(),
+                },
+            });
+        }
+    }
+
+    if !old_task_removed && new_executor_task_id != snapshot.executor_task_id {
+        if let Err(error) = executor
+            .rpc_client
+            .remove_task(&snapshot.executor_task_id)
+            .await
+        {
+            let cleanup = executor
+                .rpc_client
+                .remove_task(&new_executor_task_id)
+                .await
+                .err();
+            return Err(match cleanup {
+                Some(cleanup) => DownloadError::Compensation {
+                    operation: error.to_string(),
+                    cleanup: cleanup.to_string(),
+                },
+                None => error,
+            });
+        }
+    }
+
+    let completed_bytes = match new_task.downloaded_bytes() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+    };
+    let total_length = match database_bytes(known_total(new_task.total_size).unwrap_or(0)) {
+        Ok(total_length) => total_length,
+        Err(error) => {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+    };
+    let completed_length = match database_bytes(completed_bytes) {
+        Ok(completed_length) => completed_length,
+        Err(error) => {
+            return Err(cleanup_retry_task(executor, &new_executor_task_id, error).await);
+        }
+    };
+    if let Err(error) = db
+        .update_task_progress(
+            snapshot.task_id,
+            "downloading",
+            (total_length, completed_length, 0),
         )
         .await
-        .map_err(|error| format!("重建 aria2 任务失败：{error}"))?;
-    let new_gid = outcome.gid().to_string();
-    let next_retry = snapshot.retry_count + 1;
-    if let Err(error) = db
-        .update_gid_by_id(snapshot.db_id, &new_gid, i64::from(next_retry))
-        .await
     {
-        if outcome.is_created() {
-            return match client.remove(&new_gid).await {
-                Ok(_) => Err(format!("更新重试任务记录失败：{error}")),
-                Err(cleanup) => Err(format!(
-                    "更新重试任务记录失败：{error}；移除新 aria2 任务失败：{cleanup}"
-                )),
-            };
-        }
-        return Err(format!("更新重试任务记录失败：{error}"));
+        let cleanup_error = executor
+            .rpc_client
+            .remove_task(&new_executor_task_id)
+            .await
+            .err();
+        return Err(match cleanup_error {
+            Some(cleanup) => DownloadError::Compensation {
+                operation: format!("持久化重试进度失败：{error}"),
+                cleanup: cleanup.to_string(),
+            },
+            None => error.into(),
+        });
     }
 
     let mut states = states.lock().await;
-    let Some(mut state) = states.remove(old_gid) else {
-        return Err(format!("重试任务 {old_gid} 已从监控表移除"));
-    };
-    state.retry_with_gid(new_gid.clone(), next_retry);
-    states.insert(new_gid, state);
+    if let Some(state) = states.get_mut(&snapshot.task_id) {
+        if state.executor_task_id != snapshot.executor_task_id || is_terminal(state.status) {
+            return Ok(());
+        }
+        state.executor_task_id = new_executor_task_id.clone();
+        state.status = DownloadTaskStatus::Downloading;
+        state.retry_count = state.retry_count.saturating_add(1);
+        state.total_bytes = known_total(new_task.total_size);
+        state.completed_bytes = completed_bytes;
+        state.download_speed = 0;
+        state.last_progress_at = Instant::now();
+        tracing::info!(
+            task_id = snapshot.task_id,
+            retry = state.retry_count,
+            resumed = new_executor_task_id == snapshot.executor_task_id,
+            "edl 已接受运行期重试"
+        );
+    }
     Ok(())
 }
 
-async fn finish_failed(
-    db: &DownloadDB,
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-    error: String,
-) {
-    let identity = {
-        let states = states.lock().await;
-        states
-            .get(gid)
-            .map(|state| (state.db_id, state.retry_count))
-    };
-    let Some((db_id, retry_count)) = identity else {
-        return;
-    };
-
-    let persist_error = db
-        .mark_failed(db_id, gid, i64::from(retry_count), &error)
-        .await
-        .err();
-    let message = if let Some(persist_error) = persist_error {
-        tracing::error!(gid = %gid, error = %persist_error, "持久化下载失败状态失败");
-        format!("{error}; 写入失败状态时出错：{persist_error}")
-    } else {
-        error
-    };
-    let waiters = take_waiters(states, gid).await;
-    notify_waiters(gid, waiters, Err(message)).await;
+async fn read_executor_task(
+    executor: &ExecutorRuntime,
+    executor_task_id: &str,
+) -> Result<ExecutorTaskStatus> {
+    let value = executor.rpc_client.task_status(executor_task_id).await?;
+    serde_json::from_value(value)
+        .map_err(|error| invalid_executor_record(format!("无法解析 edl 重试任务：{error}")))
 }
 
-async fn finish_cancelled(
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-) {
-    let waiters = take_waiters(states, gid).await;
-    notify_waiters(gid, waiters, Err("aria2 任务已取消".to_string())).await;
+async fn checkpoint_is_valid(task: &ExecutorTaskStatus, snapshot: &TaskMonitorSnapshot) -> bool {
+    let Some(total) = task.total_size.filter(|total| *total > 0) else {
+        return false;
+    };
+    if task.url != snapshot.url
+        || task.file_path != snapshot.download_dir.join(&snapshot.filename)
+        || task.download_dir != snapshot.download_dir
+        || !task.supports_range
+        || task.etag.as_deref().is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    if !task.segments_are_contiguous(total) {
+        return false;
+    }
+    for segment in &task.segments {
+        let part_path = task
+            .download_dir
+            .join(format!("{}.part{}", task.id, segment.index));
+        match tokio::fs::metadata(part_path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() == segment.downloaded => {}
+            Err(error)
+                if segment.downloaded == 0 && error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    task.downloaded_bytes()
+        .is_ok_and(|bytes| bytes > 0 && bytes < total)
 }
 
-async fn take_waiters(
-    states: &Mutex<std::collections::HashMap<String, MonitorState>>,
-    gid: &str,
-) -> Vec<crate::manager::DownloadWaiter> {
-    match states.lock().await.remove(gid) {
-        Some(mut state) => state.take_waiters(),
-        None => Vec::new(),
+async fn resumed_checkpoint_is_valid(
+    task: &ExecutorTaskStatus,
+    snapshot: &TaskMonitorSnapshot,
+    previous: &ExecutorTaskStatus,
+) -> bool {
+    if task.etag != previous.etag || task.total_size != previous.total_size {
+        return false;
+    }
+    if !checkpoint_is_valid(task, snapshot).await {
+        return false;
+    }
+    match (task.downloaded_bytes(), previous.downloaded_bytes()) {
+        (Ok(current), Ok(previous)) => current >= previous,
+        _ => false,
     }
 }
 
-async fn notify_waiters(
-    gid: &str,
-    waiters: Vec<crate::manager::DownloadWaiter>,
-    result: std::result::Result<PathBuf, String>,
-) {
-    for waiter in waiters {
-        if waiter.send(result.clone()).is_err() {
-            tracing::debug!(gid = %gid, "下载调用方已停止等待");
+fn validate_executor_target(
+    task: &ExecutorTaskStatus,
+    expected_executor_task_id: &str,
+    snapshot: &TaskMonitorSnapshot,
+) -> Result<()> {
+    if task.id != expected_executor_task_id || task.id.is_empty() {
+        return Err(invalid_executor_record("edl 返回的任务 ID 与请求不一致"));
+    }
+    let target = snapshot.download_dir.join(&snapshot.filename);
+    if !task.file_path.is_absolute() || task.file_path != target {
+        return Err(invalid_executor_record(format!(
+            "edl 任务 {} 的最终路径与登记目标不一致",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
+fn is_retryable_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if let Some(code) = http_status_code(&lower) {
+        return code == 408 || code == 429 || (500..600).contains(&code);
+    }
+    [
+        "request failed",
+        "error reading chunk",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "temporarily unavailable",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn http_status_code(message: &str) -> Option<u16> {
+    for marker in ["status ", "status code "] {
+        let Some((_, suffix)) = message.split_once(marker) else {
+            continue;
+        };
+        let digits = suffix
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>();
+        if let Ok(code) = digits.parse() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn is_missing_executor_task(error: &DownloadError) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("task not found")
+}
+
+fn is_transient_executor_error(error: &DownloadError) -> bool {
+    matches!(error, DownloadError::Executor(_)) && !is_missing_executor_task(error)
+}
+
+fn is_terminal(status: DownloadTaskStatus) -> bool {
+    matches!(
+        status,
+        DownloadTaskStatus::Succeeded | DownloadTaskStatus::Failed | DownloadTaskStatus::Cancelled
+    )
+}
+
+fn database_status(status: DownloadTaskStatus) -> &'static str {
+    match status {
+        DownloadTaskStatus::Queued => "queued",
+        DownloadTaskStatus::Downloading => "downloading",
+        DownloadTaskStatus::Verifying
+        | DownloadTaskStatus::Succeeded
+        | DownloadTaskStatus::Failed
+        | DownloadTaskStatus::Cancelled => "downloading",
+    }
+}
+
+fn database_bytes(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| invalid_executor_record("edl 字节数超出数据库范围"))
+}
+
+fn known_total(total_bytes: Option<u64>) -> Option<u64> {
+    total_bytes.filter(|total| *total > 0)
+}
+
+fn invalid_executor_record(message: impl Into<String>) -> DownloadError {
+    DownloadError::InvalidRecord(message.into())
+}
+
+fn error_chain_for_log(error: &dyn StdError) -> String {
+    let mut messages = Vec::new();
+    let mut current = Some(error);
+    while let Some(source) = current {
+        messages.push(redact_urls(&source.to_string()));
+        current = source.source();
+    }
+    messages.join(" <- ")
+}
+
+fn redact_urls(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut remaining = message;
+
+    loop {
+        let https = remaining.find("https://");
+        let http = remaining.find("http://");
+        let (start, scheme_length) = match (http, https) {
+            (Some(http), Some(https)) if https < http => (https, "https://".len()),
+            (Some(http), _) => (http, "http://".len()),
+            (None, Some(https)) => (https, "https://".len()),
+            (None, None) => {
+                redacted.push_str(remaining);
+                break;
+            }
+        };
+
+        redacted.push_str(&remaining[..start]);
+        redacted.push_str("[URL 已脱敏]");
+        let url_start = start + scheme_length;
+        let (url_length, delimiter_length) = remaining[url_start..]
+            .char_indices()
+            .find(|(_, character)| {
+                character.is_whitespace() || matches!(character, ')' | ']' | '"' | '\'')
+            })
+            .map(|(index, character)| (index, character.len_utf8()))
+            .unwrap_or((remaining.len() - url_start, 0));
+        let url_end = url_start + url_length;
+        let delimiter_end = url_end + delimiter_length;
+        redacted.push_str(&remaining[url_end..delimiter_end]);
+        remaining = &remaining[delimiter_end..];
+    }
+
+    redacted
+}
+
+async fn cleanup_retry_task(
+    executor: &ExecutorRuntime,
+    executor_task_id: &str,
+    operation: DownloadError,
+) -> DownloadError {
+    match executor.rpc_client.remove_task(executor_task_id).await {
+        Ok(()) => operation,
+        Err(cleanup) => DownloadError::Compensation {
+            operation: operation.to_string(),
+            cleanup: cleanup.to_string(),
+        },
+    }
+}
+
+struct TaskMonitorSnapshot {
+    task_id: i64,
+    executor_task_id: String,
+    url: String,
+    download_dir: PathBuf,
+    filename: String,
+    status: DownloadTaskStatus,
+    retry_count: u8,
+}
+
+impl TaskMonitorSnapshot {
+    fn from_state(task_id: i64, state: &TaskRuntimeState) -> Self {
+        Self {
+            task_id,
+            executor_task_id: state.executor_task_id.clone(),
+            url: state.url.clone(),
+            download_dir: state.download_dir.clone(),
+            filename: state.filename.clone(),
+            status: state.status,
+            retry_count: state.retry_count,
         }
     }
 }
 
-fn normalize_progress(
-    previous_total: i64,
-    previous_completed: i64,
-    incoming_total: i64,
-    incoming_completed: i64,
-) -> (i64, i64) {
-    let total = previous_total.max(incoming_total).max(0);
-    let completed = previous_completed.max(incoming_completed).max(0);
-    // 未知长度的输入流有字节进展也不意味着已经达到 100%。
-    if total == 0 {
-        return (0, completed);
+#[derive(Debug, Deserialize)]
+struct ExecutorTaskStatus {
+    id: String,
+    url: String,
+    file_path: PathBuf,
+    total_size: Option<u64>,
+    supports_range: bool,
+    etag: Option<String>,
+    segments: Vec<ExecutorSegment>,
+    status: String,
+    download_dir: PathBuf,
+    error_message: Option<String>,
+}
+
+impl ExecutorTaskStatus {
+    fn downloaded_bytes(&self) -> Result<u64> {
+        self.segments.iter().try_fold(0_u64, |total, segment| {
+            if segment.end < segment.start || segment.downloaded > segment.end - segment.start {
+                return Err(invalid_executor_record(format!(
+                    "edl 任务 {} 返回了无效分片偏移",
+                    self.id
+                )));
+            }
+            total.checked_add(segment.downloaded).ok_or_else(|| {
+                invalid_executor_record(format!("edl 任务 {} 的字节数溢出", self.id))
+            })
+        })
     }
-    let total = total.max(previous_completed);
-    (total, completed.min(total))
-}
 
-fn parse_length(value: &str, field: &str) -> Result<i64> {
-    value.parse::<i64>().map_err(|error| {
-        DownloadError::Failed(format!("aria2 字段 {field} 不是有效字节数：{error}"))
-    })
-}
-
-fn normalize_aria2_path(path: &str) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let path = path
-            .strip_prefix("//?/")
-            .or_else(|| path.strip_prefix("\\\\?\\"))
-            .unwrap_or(path);
-        PathBuf::from(path)
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(path)
+    fn segments_are_contiguous(&self, total: u64) -> bool {
+        if self.segments.is_empty() {
+            return false;
+        }
+        let mut offset = 0_u64;
+        for (index, segment) in self.segments.iter().enumerate() {
+            if segment.index != index as u32
+                || segment.start != offset
+                || segment.end < segment.start
+                || segment.downloaded > segment.end - segment.start
+            {
+                return false;
+            }
+            offset = segment.end;
+        }
+        offset == total
     }
 }
 
-fn is_retryable_error(error_code: Option<&str>) -> bool {
-    matches!(
-        error_code.and_then(|code| code.parse::<u8>().ok()),
-        Some(2 | 6 | 19 | 29)
-    )
+#[derive(Debug, Deserialize)]
+struct ExecutorSegment {
+    index: u32,
+    start: u64,
+    end: u64,
+    downloaded: u64,
 }
 
-fn retry_options(dir: &str, filename: &str) -> DownloadOptions {
-    DownloadOptions {
-        dir: Some(dir.to_string()),
-        out: Some(filename.to_string()),
-        split: None,
-        max_connection_per_server: None,
-        continue_download: Some(true),
-        allow_overwrite: Some(true),
-        auto_file_renaming: Some(false),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutorStatus {
+    Pending,
+    Downloading,
+    Paused,
+    Completed,
+    Error,
+}
+
+impl ExecutorStatus {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "Pending" => Some(Self::Pending),
+            "Downloading" => Some(Self::Downloading),
+            "Paused" => Some(Self::Paused),
+            "Completed" => Some(Self::Completed),
+            "Error" => Some(Self::Error),
+            _ => None,
+        }
     }
 }
 

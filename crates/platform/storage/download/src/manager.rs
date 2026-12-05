@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -133,7 +134,7 @@ pub struct DownloadManager {
     pub(super) db: Arc<burncloud_database_sys::DownloadDB>,
     pub(super) task_states: Arc<Mutex<HashMap<i64, TaskRuntimeState>>>,
     pub(super) start_lock: Mutex<()>,
-    pub(super) task_lock: Mutex<()>,
+    pub(super) task_lock: Arc<Mutex<()>>,
     pub(super) cancellation: CancellationToken,
     pub(super) monitor: Option<JoinHandle<()>>,
 }
@@ -151,6 +152,7 @@ pub(super) struct TaskRuntimeState {
     pub(super) total_bytes: Option<u64>,
     pub(super) completed_bytes: u64,
     pub(super) download_speed: u64,
+    pub(super) last_progress_at: Instant,
     pub(super) waiters: Vec<DownloadWaiter>,
 }
 

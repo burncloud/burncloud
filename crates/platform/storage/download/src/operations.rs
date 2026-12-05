@@ -13,7 +13,7 @@ use crate::manager::{
     invalid_record, DownloadManager, DownloadStatus, DownloadTaskHandle, DownloadTaskSnapshot,
     DownloadTaskStatus, DownloadWaiter, MonitorState, MAX_RETRIES,
 };
-use crate::monitor::lifecycle_monitor_loop;
+use crate::monitor::monitor_loop;
 use crate::utils::{
     existing_database_file, extract_filename_from_url, normalize_download_dir, sanitize_filename,
     validate_url,
@@ -63,14 +63,17 @@ impl DownloadManager {
             db,
             task_states,
             start_lock: tokio::sync::Mutex::new(()),
-            task_lock: tokio::sync::Mutex::new(()),
+            task_lock: Arc::new(tokio::sync::Mutex::new(())),
             cancellation,
             monitor: None,
         };
         let executor = Arc::clone(&manager.executor);
+        let db = Arc::clone(&manager.db);
+        let task_states = Arc::clone(&manager.task_states);
+        let task_lock = Arc::clone(&manager.task_lock);
         let cancellation = manager.cancellation.clone();
         manager.monitor = Some(tokio::spawn(async move {
-            lifecycle_monitor_loop(executor, cancellation).await;
+            monitor_loop(executor, db, task_states, task_lock, cancellation).await;
         }));
 
         Ok(manager)
@@ -219,7 +222,8 @@ impl DownloadManager {
         let database_total = record
             .total_length
             .map(|value| non_negative_bytes(value, "total_length"))
-            .transpose()?;
+            .transpose()?
+            .filter(|value| *value > 0);
         let database_completed = record
             .completed_length
             .map(|value| non_negative_bytes(value, "completed_length"))
@@ -646,93 +650,14 @@ impl DownloadManager {
         task_id: i64,
         result: std::result::Result<PathBuf, DownloadError>,
     ) -> Result<()> {
-        let _task_guard = self.task_lock.lock().await;
-        let (expected_path, retry_count, verification_required) = {
-            let states = self.task_states.lock().await;
-            let state = states
-                .get(&task_id)
-                .ok_or_else(|| invalid_record(format!("任务 {task_id} 不在运行期状态表中")))?;
-            if matches!(
-                state.status,
-                DownloadTaskStatus::Succeeded
-                    | DownloadTaskStatus::Failed
-                    | DownloadTaskStatus::Cancelled
-            ) {
-                return Err(invalid_record(format!(
-                    "任务 {task_id} 已处于终态 {:?}",
-                    state.status
-                )));
-            }
-            (
-                state.download_dir.join(&state.filename),
-                state.retry_count,
-                state.verification_required,
-            )
-        };
-
-        let notification = match result {
-            Ok(path) => {
-                if !path.is_absolute() || path != expected_path {
-                    return Err(invalid_record(format!(
-                        "任务 {task_id} 的最终路径与登记目标不一致"
-                    )));
-                }
-                let Some(path) = existing_database_file(&path.to_string_lossy()).await? else {
-                    return Err(DownloadError::Failed(
-                        "下载任务的最终文件不存在或不是普通文件".to_string(),
-                    ));
-                };
-                let file_length = tokio::fs::metadata(&path).await?.len();
-                let file_length = i64::try_from(file_length)
-                    .map_err(|_| invalid_record("下载文件大小超出数据库范围"))?;
-                self.db
-                    .mark_completed(
-                        task_id,
-                        &path.to_string_lossy(),
-                        file_length,
-                        file_length,
-                        verification_required,
-                    )
-                    .await?;
-                Ok(path)
-            }
-            Err(error) => {
-                self.db
-                    .mark_failed(task_id, i64::from(retry_count), &error.to_string())
-                    .await?;
-                Err(error)
-            }
-        };
-
-        let waiters = self
-            .task_states
-            .lock()
-            .await
-            .remove(&task_id)
-            .map(|mut state| std::mem::take(&mut state.waiters))
-            .unwrap_or_default();
-        for waiter in waiters {
-            let result = match &notification {
-                Ok(path) => Ok(path.clone()),
-                Err(error) => Err(error.to_string()),
-            };
-            if waiter.send(result).is_err() {
-                tracing::debug!(task_id, "下载任务等待者已关闭");
-            }
-        }
-
-        match notification {
-            Ok(_) => {
-                let status = if verification_required {
-                    "verifying"
-                } else {
-                    "succeeded"
-                };
-                tracing::info!(task_id, status, "下载任务已完成并通知等待者");
-            }
-            Err(_) => tracing::warn!(task_id, status = "failed", "下载任务失败并通知等待者"),
-        }
-        Ok(())
+        settle_task(
+            &self.task_lock,
+            &self.db,
+            &self.task_states,
+            task_id,
+            result,
+        )
+        .await
     }
 
     /// 下载 HTTP 或 HTTPS 资源，并在任务完成后返回最终文件路径。
@@ -795,6 +720,7 @@ impl DownloadManager {
             total_bytes: None,
             completed_bytes: 0,
             download_speed: 0,
+            last_progress_at: std::time::Instant::now(),
             waiters: Vec::new(),
         };
         let handle = DownloadTaskHandle {
@@ -997,6 +923,123 @@ impl DownloadManager {
             .create_rpc_client()
             .ok_or_else(|| Aria2Error::RpcError("aria2 RPC 客户端未就绪".to_string()).into())
     }
+}
+
+pub(super) async fn settle_task(
+    task_lock: &tokio::sync::Mutex<()>,
+    db: &burncloud_database_sys::DownloadDB,
+    task_states: &tokio::sync::Mutex<
+        std::collections::HashMap<i64, crate::manager::TaskRuntimeState>,
+    >,
+    task_id: i64,
+    result: std::result::Result<PathBuf, DownloadError>,
+) -> Result<()> {
+    let _task_guard = task_lock.lock().await;
+    let (expected_path, retry_count, verification_required) = {
+        let states = task_states.lock().await;
+        let state = states
+            .get(&task_id)
+            .ok_or_else(|| invalid_record(format!("任务 {task_id} 不在运行期状态表中")))?;
+        if matches!(
+            state.status,
+            DownloadTaskStatus::Succeeded
+                | DownloadTaskStatus::Failed
+                | DownloadTaskStatus::Cancelled
+        ) {
+            return Err(invalid_record(format!(
+                "任务 {task_id} 已处于终态 {:?}",
+                state.status
+            )));
+        }
+        (
+            state.download_dir.join(&state.filename),
+            state.retry_count,
+            state.verification_required,
+        )
+    };
+
+    let notification = match result {
+        Ok(path) => {
+            if !path.is_absolute() || path != expected_path {
+                return Err(invalid_record(format!(
+                    "任务 {task_id} 的最终路径与登记目标不一致"
+                )));
+            }
+            let Some(path) = existing_database_file(&path.to_string_lossy()).await? else {
+                return Err(DownloadError::Failed(
+                    "下载任务的最终文件不存在或不是普通文件".to_string(),
+                ));
+            };
+            let file_length = tokio::fs::metadata(&path).await?.len();
+            let file_length = i64::try_from(file_length)
+                .map_err(|_| invalid_record("下载文件大小超出数据库范围"))?;
+            db.mark_completed(
+                task_id,
+                &path.to_string_lossy(),
+                file_length,
+                file_length,
+                verification_required,
+            )
+            .await?;
+            Ok(path)
+        }
+        Err(error) => {
+            db.mark_failed(task_id, i64::from(retry_count), &error.to_string())
+                .await?;
+            Err(error)
+        }
+    };
+
+    let waiters = task_states
+        .lock()
+        .await
+        .remove(&task_id)
+        .map(|mut state| std::mem::take(&mut state.waiters))
+        .unwrap_or_default();
+    for waiter in waiters {
+        let result = match &notification {
+            Ok(path) => Ok(path.clone()),
+            Err(error) => Err(error.to_string()),
+        };
+        if waiter.send(result).is_err() {
+            tracing::debug!(task_id, "下载任务等待者已关闭");
+        }
+    }
+
+    match notification {
+        Ok(_) => {
+            let status = if verification_required {
+                "verifying"
+            } else {
+                "succeeded"
+            };
+            tracing::info!(task_id, status, "下载任务已完成并通知等待者");
+        }
+        Err(error) => {
+            let error_kind = match &error {
+                DownloadError::Database(_) => "database",
+                DownloadError::Executor(_) => "executor",
+                DownloadError::Transport(_) => "transport",
+                DownloadError::Io(_) => "io",
+                DownloadError::InvalidUrl(_) => "invalid_url",
+                DownloadError::InvalidDirectory(_) => "invalid_directory",
+                DownloadError::InvalidFilename => "invalid_filename",
+                DownloadError::Failed(_) => "download",
+                DownloadError::NotificationClosed => "notification",
+                DownloadError::TaskNotFound => "not_found",
+                DownloadError::TaskNotCancellable(_) => "not_cancellable",
+                DownloadError::Compensation { .. } => "compensation",
+                DownloadError::InvalidRecord(_) => "invalid_record",
+            };
+            tracing::warn!(
+                task_id,
+                error_kind,
+                status = "failed",
+                "下载任务失败并通知等待者"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn public_status(status: DownloadStatus) -> DownloadTaskStatus {

@@ -12,7 +12,7 @@ fn test_manager(
         db: Arc::new(db),
         task_states: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         start_lock: tokio::sync::Mutex::new(()),
-        task_lock: tokio::sync::Mutex::new(()),
+        task_lock: Arc::new(tokio::sync::Mutex::new(())),
         cancellation: Default::default(),
         monitor: None,
     })

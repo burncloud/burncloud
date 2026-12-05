@@ -212,6 +212,16 @@ impl EdlRpcClient {
             .ok_or_else(|| executor_message("edl addUri 未返回有效任务 ID"))
     }
 
+    pub(super) async fn task_status(&self, task_id: &str) -> Result<Value, DownloadError> {
+        let result = self
+            .call_with_params("tellStatus", json!([task_id]))
+            .await?;
+        if !result.is_object() {
+            return Err(executor_message("edl tellStatus 返回了无效任务"));
+        }
+        Ok(result)
+    }
+
     pub(super) async fn remove_task(&self, task_id: &str) -> Result<(), DownloadError> {
         self.call_with_params("remove", json!([task_id])).await?;
         Ok(())
