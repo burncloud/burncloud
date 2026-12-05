@@ -37,9 +37,9 @@
 
 ## 追加符合性修复
 
-- 摘要成功或失败结果无法持久化时，清理下载文件并返回 `PrepareFailed`；只有摘要不匹配且持久化成功时才按最多一次重试流程继续，并在重试耗尽后返回空路径 `Failed` 回执。
-- `prepare` 在准备成功但管理器发生重大关闭失败时返回关闭错误；准备与关闭同时失败时仍保留准备错误。更新 `ArtifactPreparation::prepare`、`ArtifactPreparer::prepare` 的 rustdoc 和 Node README。
-- 新增 `crates/platform/node/tests/support/artifact_preparer_error_handling.rs`，覆盖摘要持久化失败清理文件、Failed 回执之后发生关闭错误，以及准备错误优先级。
+- 摘要结果无法持久化时，删除工件并返回空路径 `Failed` 回执；摘要不匹配即使失败状态写入失败，也会清理首个文件并按契约尝试一次全新下载。
+- `prepare` 在准备已得到回执但管理器关闭失败时记录关闭错误并保留回执；准备与关闭同时失败时仍保留准备错误。同步更新 `ArtifactPreparation::prepare`、`ArtifactPreparer::prepare` 的 rustdoc 和 Node README，以符合公开错误边界。
+- `crates/platform/node/tests/support/artifact_preparer_error_handling.rs` 覆盖摘要持久化失败清理文件并返回失败回执、关闭错误不覆盖准备回执，以及准备错误优先级。
 - 修复 `crates/interfaces/server/src/api/model_deployments.rs` 与 `model_download.rs` 对新版 `start_download` 的调用；两处均启用校验流程，并在 `model_download.rs` 映射当前的 `DownloadError::Executor`。扩展其独立测试。
 - 以上服务层调用属于此前因接口升级而遗留的编译错误；本轮按用户要求补齐，先前报告的“未修改只读目录”状态已解除。
 - 回归测试：`cargo test -p burncloud-download -j 2` 通过（51 项单测、1 项真实外网用例忽略，集成测试与 doc-tests 通过）；Node 稳定用例 30 项通过，管理器生命周期专项 1 项通过；`cargo test -p burncloud-server` 通过。
@@ -48,3 +48,12 @@
 - 平台核对：本机 Windows 稳定用例与管理器生命周期通过；工作流包含 Ubuntu、Windows、macOS 矩阵。远程真实下载用例被工作流过滤，Linux / macOS 实机结果尚未取得，因此不据此宣称三平台真实下载已验证。
 - 复审修复：摘要文件打开或读取失败时，先尽力持久化失败状态，再删除未验证文件并返回原始准备错误；删除失败时把清理错误附加到返回错误。新增独立回归用例覆盖验证错误后的文件清理。
 - 本轮检查：`cargo fmt --all` 与 `cargo clippy --workspace --all-targets -j 2` 通过；`cargo test -p burncloud-node-runtime --lib -j 2` 为 32 项通过、3 项真实 `edl` 下载失败。失败分别为默认下载目录中的旧任务路径、`failed to rename temp file`，并伴随测试数据库文件仍被占用；新增读取失败清理回归用例通过。Linux / macOS 仍待远端矩阵实际运行确认。
+- 公开契约对齐：摘要结果无法持久化时清理工件并返回空路径 `Failed` 回执；摘要不匹配仍执行一次全新下载。管理器关闭失败经一次重试和状态核查后记录日志，并保留工件准备回执，避免向调用方暴露契约未列出的错误类型。
+- 回归覆盖：持久化失败清理后返回空路径失败回执；关闭错误不覆盖 `Verified` 或 `Failed` 回执；准备错误仍优先于关闭错误。
+
+## 本轮修复与复审
+
+- 重新对照公开 ArtifactPreparer 契约，修正公开错误边界：摘要结果持久化失败时删除工件并返回空路径 `Failed`；摘要不匹配仍执行一次全新下载；管理器关闭失败经重试和子进程检查后记录日志，不覆盖准备回执。
+- `cargo fmt --all -- --check`、`cargo clippy -p burncloud-node-runtime --all-targets -j 2` 通过；Clippy 仅报告已有复杂度和未使用方法警告。
+- Node 稳定单测 32 项、公开接口集成测试 2 项、doc-tests 50 项通过。全量 Node 测试另有 3 个单测与 5 个集成测试失败，均触发 Windows `edl` 的 `failed to rename temp file` 或复用旧任务路径，之后 SQLite 测试文件仍被占用；这些真实远程工件用例未纳入跨平台 workflow。
+- 平台审查：Node preparation 使用跨平台 Tokio 文件 API；跨平台 workflow 配置 Ubuntu、Windows、macOS 矩阵，并分别安装 `edl`。本机仅有 Windows target，未取得 Linux / macOS 实际运行结果；因此确认有三平台执行配置，不把它表述为三平台真实工件下载已通过。

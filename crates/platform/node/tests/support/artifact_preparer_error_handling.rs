@@ -9,22 +9,30 @@ use super::{resolve_prepare_and_release, ArtifactPreparer};
 use crate::preparation::{ArtifactPrepareError, ArtifactVerificationStatus, PreparedArtifact};
 
 #[test]
-fn shutdown_error_is_returned_even_when_preparation_returns_failed_receipt(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn shutdown_error_does_not_replace_failed_receipt() -> Result<(), Box<dyn std::error::Error>> {
     let receipt = PreparedArtifact::new("", ArtifactVerificationStatus::Failed)?;
     let result = resolve_prepare_and_release(
-        Ok(receipt),
+        Ok(receipt.clone()),
         Err(ArtifactPrepareError::PrepareFailed(
             "shutdown failed".to_string(),
         )),
     );
 
-    assert_eq!(
-        result,
+    assert_eq!(result, Ok(receipt));
+    Ok(())
+}
+
+#[test]
+fn shutdown_error_does_not_replace_verified_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    let receipt = PreparedArtifact::new("models/model.gguf", ArtifactVerificationStatus::Verified)?;
+    let result = resolve_prepare_and_release(
+        Ok(receipt.clone()),
         Err(ArtifactPrepareError::PrepareFailed(
-            "shutdown failed".to_string()
-        ))
+            "shutdown failed".to_string(),
+        )),
     );
+
+    assert_eq!(result, Ok(receipt));
     Ok(())
 }
 
@@ -48,7 +56,7 @@ fn preparation_error_keeps_precedence_over_shutdown_error() {
 }
 
 #[tokio::test]
-async fn verification_persistence_error_is_preserved_after_file_cleanup(
+async fn verification_persistence_error_returns_failed_receipt_after_file_cleanup(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = std::env::temp_dir().join(format!(
@@ -60,13 +68,15 @@ async fn verification_persistence_error_is_preserved_after_file_cleanup(
     let preparer = ArtifactPreparer::new();
     let error = ArtifactPrepareError::PrepareFailed("database write failed".to_string());
     let result = preparer
-        .cleanup_after_verification_error(17, &path, error)
+        .failed_receipt_after_persistence_error(17, &path, error)
         .await;
 
+    let receipt = result?;
     assert_eq!(
-        result,
-        ArtifactPrepareError::PrepareFailed("database write failed".to_string())
+        receipt.verification_status(),
+        ArtifactVerificationStatus::Failed
     );
+    assert!(receipt.local_path().as_os_str().is_empty());
     assert!(!path.exists());
     Ok(())
 }

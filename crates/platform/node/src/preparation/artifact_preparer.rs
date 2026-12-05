@@ -44,8 +44,9 @@ pub trait ArtifactPreparation: Send + Sync {
     /// # 注意
     ///
     /// 实现必须拒绝不支持的来源，并且不能把未通过摘要校验的路径作为成功回执返回。
-    /// 来源拒绝、管理器启动、下载、文件读写 / 删除、摘要结果持久化失败或重大关闭失败
-    /// 返回 `PrepareFailed`；摘要不匹配返回空路径的 `Failed` 回执。
+    /// 来源拒绝、管理器启动、下载和文件读取 / 删除失败返回 `PrepareFailed`；
+    /// 摘要不匹配或校验结果无法持久化时返回空路径的 `Failed` 回执。
+    /// 管理器关闭失败会记录日志，不改变已生成的工件回执。
     async fn prepare(
         &self,
         url: Url,
@@ -120,8 +121,8 @@ impl ArtifactPreparer {
     ///
     /// 只接受受支持主机名的 HTTP(S) URL。摘要不匹配时最多重新下载并校验一次；
     /// 两次校验均失败会返回 `Failed` 回执而不是未校验路径。来源拒绝、管理器启动、
-    /// 下载、文件读写 / 删除、摘要结果持久化失败或重大管理器关闭失败返回
-    /// `PrepareFailed`。
+    /// 下载和文件读取 / 删除失败返回 `PrepareFailed`；摘要结果无法持久化时会删除
+    /// 工件并返回空路径的 `Failed` 回执。管理器关闭失败会记录日志，不改变工件回执。
     pub async fn prepare(
         &self,
         url: Url,
@@ -436,9 +437,13 @@ impl ArtifactPreparer {
                 )
                 .await
             {
-                return Err(self
-                    .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
-                    .await);
+                return self
+                    .failed_receipt_after_persistence_error(
+                        first_handle.task_id,
+                        &first_path,
+                        error,
+                    )
+                    .await;
             }
             return self.build_receipt(first_path, true);
         }
@@ -452,9 +457,11 @@ impl ArtifactPreparer {
             )
             .await
         {
-            return Err(self
-                .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
-                .await);
+            tracing::error!(
+                task_id = first_handle.task_id,
+                error = ?error,
+                "摘要不匹配后持久化失败状态失败，仍按契约执行一次全新下载"
+            );
         }
         self.remove_downloaded_file(first_handle.task_id, &first_path)
             .await?;
@@ -490,9 +497,13 @@ impl ArtifactPreparer {
                 )
                 .await
             {
-                return Err(self
-                    .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
-                    .await);
+                return self
+                    .failed_receipt_after_persistence_error(
+                        retry_handle.task_id,
+                        &retry_path,
+                        error,
+                    )
+                    .await;
             }
             return self.build_receipt(retry_path, true);
         }
@@ -506,9 +517,11 @@ impl ArtifactPreparer {
             )
             .await
         {
-            return Err(self
-                .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
-                .await);
+            tracing::error!(
+                task_id = retry_handle.task_id,
+                error = ?error,
+                "摘要重试失败后持久化失败状态失败，返回空路径失败回执"
+            );
         }
         self.remove_downloaded_file(retry_handle.task_id, &retry_path)
             .await?;
@@ -542,6 +555,21 @@ impl ArtifactPreparer {
                 "{verification_error}; failed to remove artifact after verification failure: {cleanup_error}"
             )),
         }
+    }
+
+    async fn failed_receipt_after_persistence_error(
+        &self,
+        task_id: i64,
+        path: &Path,
+        persistence_error: ArtifactPrepareError,
+    ) -> Result<PreparedArtifact, ArtifactPrepareError> {
+        tracing::error!(
+            task_id,
+            error = ?persistence_error,
+            "无法持久化摘要结果，删除工件并返回失败回执"
+        );
+        self.remove_downloaded_file(task_id, path).await?;
+        self.build_receipt(PathBuf::new(), false)
     }
 
     async fn persist_verification_success(
@@ -721,9 +749,9 @@ fn resolve_prepare_and_release(
             Err(prepare_error)
         }
         (Err(prepare_error), Ok(())) => Err(prepare_error),
-        (Ok(_artifact), Err(shutdown_error)) => {
+        (Ok(artifact), Err(shutdown_error)) => {
             tracing::error!(error = ?shutdown_error, "工件准备成功但下载管理器关闭失败");
-            Err(shutdown_error)
+            Ok(artifact)
         }
         (Ok(artifact), Ok(())) => Ok(artifact),
     }
