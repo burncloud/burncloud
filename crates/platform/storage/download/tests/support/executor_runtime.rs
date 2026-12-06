@@ -1,11 +1,69 @@
 use super::EdlRpcClient;
 use mockito::Matcher;
 use serde_json::json;
+use std::error::Error;
+use std::fs;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::sleep;
 use url::Url;
+
+#[test]
+#[allow(
+    clippy::panic_in_result_fn,
+    reason = "测试断言用于验证 edl 配置路径与内容"
+)]
+fn edl_process_config_uses_user_agent_and_project_timeout_in_platform_config_locations(
+) -> Result<(), Box<dyn Error>> {
+    let source_dir = tempfile::tempdir()?;
+    let source = source_dir
+        .path()
+        .join(if cfg!(windows) { "edl.exe" } else { "edl" });
+    fs::write(&source, b"edl fixture")?;
+
+    let config = super::EdlProcessConfig::for_executable(source.clone())?;
+    let download_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("test executable path should have a parent")?
+        .join("models");
+    let download_dir = serde_json::to_string(&download_dir.to_string_lossy())?;
+    let expected_config = format!(
+        "download_dir = {download_dir}\nuser_agent = \"{}\"\ntimeout_secs = {}\n",
+        super::EDL_USER_AGENT,
+        super::EDL_TIMEOUT_SECS
+    );
+
+    #[cfg(windows)]
+    {
+        assert_ne!(config.executable, source);
+        assert_eq!(fs::read(&config.executable)?, b"edl fixture");
+        assert_eq!(
+            fs::read_to_string(config._directory.path().join("config.toml"))?,
+            expected_config
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        assert_eq!(config.executable, source);
+        assert_eq!(
+            fs::read_to_string(config._directory.path().join(".config/edl/config.toml"))?,
+            expected_config
+        );
+        assert_eq!(
+            fs::read_to_string(
+                config
+                    ._directory
+                    .path()
+                    .join("Library/Application Support/edl/config.toml")
+            )?,
+            expected_config
+        );
+    }
+
+    Ok(())
+}
 
 #[tokio::test]
 async fn checks_edl_readiness_and_closes_rpc_client_idempotently() {
@@ -126,6 +184,7 @@ async fn reaps_edl_child_and_allows_repeated_shutdown() {
         child: tokio::sync::Mutex::new(Some(child)),
         rpc_client,
         endpoint,
+        _edl_config: None,
     };
 
     assert!(runtime.shutdown().await.is_ok());

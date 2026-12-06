@@ -3,6 +3,9 @@
     reason = "edl JSON-RPC 协议边界需要动态 JSON 值"
 )]
 
+use std::env;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
@@ -19,11 +22,115 @@ use crate::DownloadError;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const EDL_TIMEOUT_SECS: u64 = 36_000;
+const EDL_USER_AGENT: &str = "ExquisiteDownload/0.1.0";
+
+struct EdlProcessConfig {
+    _directory: tempfile::TempDir,
+    executable: PathBuf,
+}
+
+impl EdlProcessConfig {
+    fn new() -> Result<Self, DownloadError> {
+        Self::for_executable(find_edl_executable()?)
+    }
+
+    fn for_executable(executable: PathBuf) -> Result<Self, DownloadError> {
+        let directory = tempfile::Builder::new()
+            .prefix("burncloud-edl-")
+            .tempdir()
+            .map_err(|error| executor_error("创建 edl 隔离配置目录失败", error))?;
+        let download_dir = env::current_exe()
+            .map_err(|error| executor_error("读取应用可执行文件路径失败", error))?
+            .parent()
+            .ok_or_else(|| executor_message("应用可执行文件路径无效"))?
+            .join("models");
+        let download_dir = serde_json::to_string(&download_dir.to_string_lossy())
+            .map_err(|error| executor_error("序列化 edl 下载目录失败", error))?;
+        let config = format!(
+            "download_dir = {download_dir}\nuser_agent = \"{EDL_USER_AGENT}\"\ntimeout_secs = {EDL_TIMEOUT_SECS}\n"
+        );
+
+        #[cfg(windows)]
+        let executable = {
+            let path = directory.path().join("edl.exe");
+            fs::copy(&executable, &path)
+                .map_err(|error| executor_error("复制 edl 执行器失败", error))?;
+            write_edl_config(&directory.path().join("config.toml"), &config)?;
+            path
+        };
+
+        #[cfg(not(windows))]
+        {
+            write_edl_config(
+                &directory
+                    .path()
+                    .join(".config")
+                    .join("edl")
+                    .join("config.toml"),
+                &config,
+            )?;
+            write_edl_config(
+                &directory
+                    .path()
+                    .join("Library")
+                    .join("Application Support")
+                    .join("edl")
+                    .join("config.toml"),
+                &config,
+            )?;
+        }
+
+        Ok(Self {
+            _directory: directory,
+            executable,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn configure_command(&self, command: &mut Command) {
+        command
+            .env("HOME", self._directory.path())
+            .env("XDG_CONFIG_HOME", self._directory.path().join(".config"));
+    }
+
+    #[cfg(windows)]
+    fn configure_command(&self, _command: &mut Command) {}
+}
+
+fn find_edl_executable() -> Result<PathBuf, DownloadError> {
+    let path = env::var_os("PATH").ok_or_else(|| executor_message("环境变量 PATH 未设置"))?;
+    let names: &[&str] = if cfg!(windows) {
+        &["edl.exe", "edl"]
+    } else {
+        &["edl"]
+    };
+
+    for directory in env::split_paths(&path) {
+        for name in names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(executor_message("PATH 中未找到 edl 可执行文件"))
+}
+
+fn write_edl_config(path: &std::path::Path, content: &str) -> Result<(), DownloadError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| executor_message("edl 配置文件路径无效"))?;
+    fs::create_dir_all(parent).map_err(|error| executor_error("创建 edl 配置目录失败", error))?;
+    fs::write(path, content).map_err(|error| executor_error("写入 edl 配置文件失败", error))
+}
 
 pub(super) struct ExecutorRuntime {
     pub(super) child: Mutex<Option<Child>>,
     pub(super) rpc_client: EdlRpcClient,
     pub(super) endpoint: Url,
+    _edl_config: Option<EdlProcessConfig>,
 }
 
 impl ExecutorRuntime {
@@ -34,6 +141,7 @@ impl ExecutorRuntime {
             child: Mutex::new(None),
             rpc_client,
             endpoint,
+            _edl_config: None,
         })
     }
 
@@ -44,7 +152,10 @@ impl ExecutorRuntime {
         let endpoint = Url::parse(&format!("http://127.0.0.1:{port}/jsonrpc"))
             .map_err(|error| executor_error("构造 RPC 地址失败", error))?;
         let rpc_client = EdlRpcClient::new(endpoint.clone())?;
-        let child = Command::new("edl")
+        let edl_config = EdlProcessConfig::new()?;
+        let mut command = Command::new(&edl_config.executable);
+        edl_config.configure_command(&mut command);
+        let child = command
             .arg("rpc")
             .arg("--listen")
             .arg(format!("127.0.0.1:{port}"))
@@ -58,6 +169,7 @@ impl ExecutorRuntime {
             child: Mutex::new(Some(child)),
             rpc_client,
             endpoint,
+            _edl_config: Some(edl_config),
         };
 
         if let Err(operation) = runtime.wait_until_ready().await {

@@ -38,7 +38,7 @@ async fn acquire_waits_until_manager_shutdown_finishes() {
 
 #[cfg_attr(
     not(windows),
-    ignore = "真实 aria2 生命周期测试需要 Windows 可执行文件"
+    ignore = "真实 edl 生命周期测试需要安装 exquisite-download"
 )]
 #[tokio::test]
 async fn manager_references_are_reused_and_released_in_order(

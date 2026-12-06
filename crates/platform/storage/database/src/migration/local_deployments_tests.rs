@@ -384,13 +384,15 @@ async fn exercise_upgrade(url: &str, kind: &str) -> TestResult {
         assert_columns(pool, kind).await?;
         assert_indexes_and_constraints(pool, kind).await?;
         assert_inflight_uniqueness(pool, kind).await?;
-        let after: (i64, String, String, i64, i64, Option<String>) = sqlx::query_as(
+        let download_sql = adapt_sql(
+            kind == "postgres",
             "SELECT id, url, status, CAST(total_length AS BIGINT), \
              CAST(completed_length AS BIGINT), error FROM sys_downloads WHERE id = ?",
-        )
-        .bind(before.0)
-        .fetch_one(pool)
-        .await?;
+        );
+        let after: (i64, String, String, i64, i64, Option<String>) = sqlx::query_as(&download_sql)
+            .bind(before.0)
+            .fetch_one(pool)
+            .await?;
         check(
             after.0 == before.0
                 && after.1 == "https://example.invalid/legacy-0019"

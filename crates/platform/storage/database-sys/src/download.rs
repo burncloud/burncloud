@@ -6,6 +6,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+const SYS_DOWNLOAD_COLUMNS: &str =
+    "id, url, status, total_length, completed_length, download_speed, \
+    download_dir, filename, retry_count, error, final_path, \
+    CAST(completed_at AS TEXT) AS completed_at, \
+    CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at, \
+    model, source, revision, variant_id, artifact_uri, checksum, actual_sha256";
+
 /// 使用稳定数据库 ID 持久化的下载任务。
 ///
 /// # Examples
@@ -144,7 +151,9 @@ impl DownloadDB {
         }
         self.db
             .fetch_optional_with_params(
-                "SELECT * FROM sys_downloads WHERE id = ?",
+                &format!(
+                    "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads WHERE id = CAST(? AS BIGINT)"
+                ),
                 vec![id.to_string()],
             )
             .await
@@ -219,6 +228,14 @@ impl DownloadDB {
         Utc::now().to_rfc3339()
     }
 
+    fn timestamp_placeholder(&self) -> &'static str {
+        if self.db.kind() == "postgres" {
+            "CAST(? AS TIMESTAMP)"
+        } else {
+            "?"
+        }
+    }
+
     /// 插入一条等待执行的下载任务并返回稳定数据库 ID。
     ///
     /// 来源、目录和文件名须已由下载管理器校验并规范化。该方法只写入 `queued` 记录；
@@ -248,12 +265,13 @@ impl DownloadDB {
         debug_assert!(!filename.trim().is_empty());
 
         let now = Self::now_string();
+        let timestamp_placeholder = self.timestamp_placeholder();
         let rows = self
             .db
             .query_with_params(
-                r#"INSERT INTO sys_downloads
+                &format!(r#"INSERT INTO sys_downloads
                    (url, status, download_dir, filename, created_at, updated_at)
-                   VALUES (?, 'queued', ?, ?, ?, ?) RETURNING id"#,
+                   VALUES (?, 'queued', ?, ?, {timestamp_placeholder}, {timestamp_placeholder}) RETURNING id"#),
                 vec![
                     url.to_string(),
                     download_dir.to_string(),
@@ -310,10 +328,12 @@ impl DownloadDB {
 
         self.db
             .fetch_optional_with_params::<SysDownload>(
-                "SELECT * FROM sys_downloads \
-                 WHERE url = ? AND download_dir = ? AND filename = ? \
-                   AND status IN ('verifying', 'succeeded') \
-                   AND final_path IS NOT NULL AND final_path <> '' ORDER BY id DESC LIMIT 1",
+                &format!(
+                    "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads \
+                     WHERE url = ? AND download_dir = ? AND filename = ? \
+                       AND status IN ('verifying', 'succeeded') \
+                       AND final_path IS NOT NULL AND final_path <> '' ORDER BY id DESC LIMIT 1"
+                ),
                 vec![
                     url.to_string(),
                     download_dir.to_string(),
@@ -363,9 +383,12 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = ?, total_length = ?, completed_length = ?, \
-                 download_speed = ?, updated_at = ? WHERE id = ? \
-                 AND (status = ? OR (status = 'queued' AND ? = 'downloading'))",
+                &format!(
+                    "UPDATE sys_downloads SET status = ?, total_length = CAST(? AS BIGINT), completed_length = CAST(? AS BIGINT), \
+                     download_speed = CAST(? AS BIGINT), updated_at = {} WHERE id = CAST(? AS BIGINT) \
+                     AND (status = ? OR (status = 'queued' AND ? = 'downloading'))",
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     status.to_string(),
                     total_length.to_string(),
@@ -423,8 +446,11 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET retry_count = ?, updated_at = ? \
-                 WHERE id = ? AND status = 'downloading' AND retry_count = ?",
+                &format!(
+                    "UPDATE sys_downloads SET retry_count = CAST(? AS BIGINT), updated_at = {} \
+                     WHERE id = CAST(? AS BIGINT) AND status = 'downloading' AND retry_count = CAST(? AS BIGINT)",
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     retry_count.to_string(),
                     Self::now_string(),
@@ -489,8 +515,13 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = ?, final_path = ?, total_length = ?, \
-                 completed_length = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'downloading'",
+                &format!(
+                    "UPDATE sys_downloads SET status = ?, final_path = ?, total_length = CAST(? AS BIGINT), \
+                     completed_length = CAST(? AS BIGINT), completed_at = {}, updated_at = {} \
+                     WHERE id = CAST(? AS BIGINT) AND status = 'downloading'",
+                    self.timestamp_placeholder(),
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     status.to_string(),
                     final_path.to_string(),
@@ -536,8 +567,11 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = 'failed', retry_count = ?, error = ?, \
-                 updated_at = ? WHERE id = ? AND status IN ('queued', 'downloading', 'verifying')",
+                &format!(
+                    "UPDATE sys_downloads SET status = 'failed', retry_count = CAST(? AS BIGINT), error = ?, \
+                     updated_at = {} WHERE id = CAST(? AS BIGINT) AND status IN ('queued', 'downloading', 'verifying')",
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     retry_count.to_string(),
                     error.to_string(),
@@ -585,8 +619,11 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = 'cancelled', updated_at = ? \
-                 WHERE id = ? AND status IN ('queued', 'downloading', 'verifying')",
+                &format!(
+                    "UPDATE sys_downloads SET status = 'cancelled', updated_at = {} \
+                     WHERE id = CAST(? AS BIGINT) AND status IN ('queued', 'downloading', 'verifying')",
+                    self.timestamp_placeholder()
+                ),
                 vec![Self::now_string(), id.to_string()],
             )
             .await
@@ -685,13 +722,16 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET model = ?, source = ?, revision = ?, variant_id = ?, \
-                 artifact_uri = ?, checksum = ?, updated_at = ? WHERE id = ? \
-                 AND status IN ('queued', 'downloading', 'verifying') \
-                 AND ((model IS NULL AND source IS NULL AND revision IS NULL AND variant_id IS NULL \
-                       AND artifact_uri IS NULL AND checksum IS NULL) \
-                      OR (model = ? AND source = ? AND revision = ? AND variant_id = ? \
-                          AND artifact_uri = ? AND checksum = ?))",
+                &format!(
+                    "UPDATE sys_downloads SET model = ?, source = ?, revision = ?, variant_id = ?, \
+                     artifact_uri = ?, checksum = ?, updated_at = {} WHERE id = CAST(? AS BIGINT) \
+                     AND status IN ('queued', 'downloading', 'verifying') \
+                     AND ((model IS NULL AND source IS NULL AND revision IS NULL AND variant_id IS NULL \
+                           AND artifact_uri IS NULL AND checksum IS NULL) \
+                          OR (model = ? AND source = ? AND revision = ? AND variant_id = ? \
+                              AND artifact_uri = ? AND checksum = ?))",
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     model.to_string(),
                     source.to_string(),
@@ -773,9 +813,13 @@ impl DownloadDB {
         let result = self
             .db
             .execute_query_with_params(
-                "UPDATE sys_downloads SET status = 'succeeded', actual_sha256 = ?, \
-                 completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = ? \
-                 AND status = 'verifying' AND final_path IS NOT NULL AND final_path <> ''",
+                &format!(
+                    "UPDATE sys_downloads SET status = 'succeeded', actual_sha256 = ?, \
+                     completed_at = COALESCE(completed_at, {}), updated_at = {} WHERE id = CAST(? AS BIGINT) \
+                     AND status = 'verifying' AND final_path IS NOT NULL AND final_path <> ''",
+                    self.timestamp_placeholder(),
+                    self.timestamp_placeholder()
+                ),
                 vec![
                     actual_sha256.to_string(),
                     now.clone(),
@@ -833,8 +877,11 @@ impl DownloadDB {
             Some(actual_sha256) => self
                 .db
                 .execute_query_with_params(
-                    "UPDATE sys_downloads SET status = 'failed', actual_sha256 = ?, error = ?, \
-                         updated_at = ? WHERE id = ? AND status = 'verifying'",
+                    &format!(
+                        "UPDATE sys_downloads SET status = 'failed', actual_sha256 = ?, error = ?, \
+                         updated_at = {} WHERE id = CAST(? AS BIGINT) AND status = 'verifying'",
+                        self.timestamp_placeholder()
+                    ),
                     vec![
                         actual_sha256.to_string(),
                         error.to_string(),
@@ -850,8 +897,11 @@ impl DownloadDB {
             None => self
                 .db
                 .execute_query_with_params(
-                    "UPDATE sys_downloads SET status = 'failed', actual_sha256 = NULL, error = ?, \
-                         updated_at = ? WHERE id = ? AND status = 'verifying'",
+                    &format!(
+                        "UPDATE sys_downloads SET status = 'failed', actual_sha256 = NULL, error = ?, \
+                         updated_at = {} WHERE id = CAST(? AS BIGINT) AND status = 'verifying'",
+                        self.timestamp_placeholder()
+                    ),
                     vec![error.to_string(), Self::now_string(), id.to_string()],
                 )
                 .await
@@ -921,10 +971,12 @@ impl DownloadDB {
         }
         self.db
             .fetch_optional_with_params::<SysDownload>(
-                "SELECT * FROM sys_downloads \
-                 WHERE model = ? AND source = ? AND revision = ? AND variant_id = ? \
-                   AND artifact_uri = ? AND checksum = ? \
-                 ORDER BY created_at IS NULL ASC, created_at DESC, id DESC LIMIT 1",
+                &format!(
+                    "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads \
+                     WHERE model = ? AND source = ? AND revision = ? AND variant_id = ? \
+                       AND artifact_uri = ? AND checksum = ? \
+                     ORDER BY created_at IS NULL ASC, created_at DESC, id DESC LIMIT 1"
+                ),
                 vec![
                     model.to_string(),
                     source.to_string(),
@@ -972,11 +1024,14 @@ impl DownloadDB {
         }
         self.db
             .fetch_all_with_params::<SysDownload>(
-                "SELECT * FROM sys_downloads WHERE model = ? AND source = ? AND revision = ? \
-                 AND variant_id IS NOT NULL AND TRIM(variant_id) <> '' \
-                 AND artifact_uri IS NOT NULL AND TRIM(artifact_uri) <> '' \
-                 AND checksum IS NOT NULL AND TRIM(checksum) <> '' \
-                 ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
+                &format!(
+                    "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads \
+                     WHERE model = ? AND source = ? AND revision = ? \
+                     AND variant_id IS NOT NULL AND TRIM(variant_id) <> '' \
+                     AND artifact_uri IS NOT NULL AND TRIM(artifact_uri) <> '' \
+                     AND checksum IS NOT NULL AND TRIM(checksum) <> '' \
+                     ORDER BY created_at IS NULL ASC, created_at DESC, id DESC"
+                ),
                 vec![model.into(), source.into(), revision.into()],
             )
             .await
@@ -1017,18 +1072,20 @@ impl DownloadDB {
             Some(status) => {
                 self.db
                     .fetch_all_with_params::<SysDownload>(
-                        "SELECT * FROM sys_downloads WHERE status = ? \
-                         ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
+                        &format!(
+                            "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads WHERE status = ? \
+                             ORDER BY created_at IS NULL ASC, created_at DESC, id DESC"
+                        ),
                         vec![status.to_string()],
                     )
                     .await
             }
             None => {
                 self.db
-                    .fetch_all::<SysDownload>(
-                        "SELECT * FROM sys_downloads \
-                         ORDER BY created_at IS NULL ASC, created_at DESC, id DESC",
-                    )
+                    .fetch_all::<SysDownload>(&format!(
+                        "SELECT {SYS_DOWNLOAD_COLUMNS} FROM sys_downloads \
+                             ORDER BY created_at IS NULL ASC, created_at DESC, id DESC"
+                    ))
                     .await
             }
         };

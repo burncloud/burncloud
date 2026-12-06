@@ -226,7 +226,8 @@ impl Database {
         params: Vec<String>,
     ) -> Result<sqlx::any::AnyQueryResult> {
         let conn = self.get_connection()?;
-        let mut query_builder = sqlx::query(query);
+        let query = crate::placeholder::adapt_sql(self.database_url.starts_with("postgres"), query);
+        let mut query_builder = sqlx::query(&query);
 
         for param in params {
             query_builder = query_builder.bind(param);
@@ -244,7 +245,8 @@ impl Database {
 
     pub async fn query_with_params(&self, query: &str, params: Vec<String>) -> Result<Vec<AnyRow>> {
         let conn = self.get_connection()?;
-        let mut query_builder = sqlx::query(query);
+        let query = crate::placeholder::adapt_sql(self.database_url.starts_with("postgres"), query);
+        let mut query_builder = sqlx::query(&query);
 
         for param in params {
             query_builder = query_builder.bind(param);
@@ -293,7 +295,8 @@ impl Database {
         T: for<'r> sqlx::FromRow<'r, AnyRow> + Send + Unpin,
     {
         let conn = self.get_connection()?;
-        let mut query_builder = sqlx::query_as::<_, T>(query);
+        let query = crate::placeholder::adapt_sql(self.database_url.starts_with("postgres"), query);
+        let mut query_builder = sqlx::query_as::<_, T>(&query);
 
         for param in params {
             query_builder = query_builder.bind(param);
@@ -309,7 +312,8 @@ impl Database {
         T: for<'r> sqlx::FromRow<'r, AnyRow> + Send + Unpin,
     {
         let conn = self.get_connection()?;
-        let mut query_builder = sqlx::query_as::<_, T>(query);
+        let query = crate::placeholder::adapt_sql(self.database_url.starts_with("postgres"), query);
+        let mut query_builder = sqlx::query_as::<_, T>(&query);
 
         for param in params {
             query_builder = query_builder.bind(param);
