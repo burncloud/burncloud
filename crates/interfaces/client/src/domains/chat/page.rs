@@ -1,11 +1,12 @@
 //! Chat 首页页面组合与交互事件。
 
 use super::{
-    backend::{ChatBackend, HttpBackend},
+    backend::{Callback, ChatBackend, HttpBackend},
     model::{
-        gib, resource_label, ChatMessage, ChatModel, HardwareEvent, MessageRole, Preparation,
-        PreparationStage,
+        format_bytes, gib, resource_label, ChatMessage, ChatModel, ErrorKind, HardwareEvent,
+        MessageRole, Preparation, PreparationStage,
     },
+    preference::SavedModelPreference,
     selector::CatalogPicker,
     state::{ChatAction, ChatState, GenerationPlan, ReasoningEffort},
 };
@@ -13,14 +14,14 @@ use crate::shared::ui::{GlobalStyle, Icon, IconName, Logo};
 use dioxus::core::{Runtime, Task};
 use dioxus::prelude::*;
 use keyboard_types::{Key, Modifiers};
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 /// 只在当前组件树中注入，不建立全局服务注册器。
 #[derive(Clone)]
 pub(super) struct BackendHandle(pub(super) Rc<dyn ChatBackend>);
 
 #[derive(Clone, Copy)]
-struct GenerationTask(Signal<Option<Task>>);
+struct GenerationTask(Signal<Vec<(u64, Task)>>);
 
 #[derive(Clone, Copy)]
 struct PreparationTask(Signal<Option<(u64, Task)>>);
@@ -30,6 +31,39 @@ struct ChatScope(ScopeId);
 
 const LIVEVIEW_ENTER_PREVENT_DEFAULT: &str =
     "if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); }";
+const MODEL_PREFERENCE_STORAGE_KEY: &str = "burncloud_chat_model_preference";
+
+fn start_chat_window_drag(event: Event<MouseData>) {
+    if event.data().trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
+        crate::platform::desktop::drag_window();
+    }
+}
+fn stop_chat_window_drag(event: Event<MouseData>) {
+    event.stop_propagation();
+}
+
+// 浏览器本地记录跟随状态，避免每个流式 token 都覆盖用户的历史滚动位置。
+const CHAT_SCROLL_SCRIPT: &str = r#"
+const scroller = document.querySelector('.chat-message-scroll');
+if (scroller) {
+    const conversationId = scroller.dataset.conversationId || '';
+    if (scroller.dataset.scrollConversationId !== conversationId) {
+        scroller.dataset.scrollConversationId = conversationId;
+        scroller.dataset.followingBottom = 'true';
+    }
+    if (scroller.dataset.scrollTracking !== 'true') {
+        scroller.dataset.scrollTracking = 'true';
+        scroller.addEventListener('scroll', () => {
+            scroller.dataset.followingBottom = String(
+                scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 80,
+            );
+        }, { passive: true });
+    }
+    if (scroller.dataset.followingBottom === 'true') {
+        scroller.scrollTop = scroller.scrollHeight;
+    }
+}
+"#;
 
 /// 渲染带模型搜索和初始化卡片的 Chat 工作台。
 ///
@@ -45,7 +79,8 @@ const LIVEVIEW_ENTER_PREVENT_DEFAULT: &str =
 /// `/` 和 `/home` 使用同一组件。目录来自主服务的模型选择接口，与网关共用监听端口。
 /// 硬件检测与目录工件下载通过公开的 Node 接口完成；目录下载成功只表示文件已校验。
 /// `ArtifactReady` 不代表模型已经部署或可以推理。
-/// 状态只存在于当前客户端会话，目录可访问不代表已部署。
+/// 桌面客户端和 LiveView 会从运行进程的本地数据目录恢复对话记录；LiveView 会话共用该文件。目录可访问不代表已部署。
+/// 最近模型制品身份与部署任务 ID 保存在本机模型偏好中；启动时重新查询目录工件和部署任务状态。
 #[component]
 pub fn ChatHome() -> Element {
     use_context_provider(|| {
@@ -53,11 +88,127 @@ pub fn ChatHome() -> Element {
             .unwrap_or_else(|| BackendHandle(Rc::new(HttpBackend::default())))
     });
     use_context_provider(|| ChatScope(Runtime::current().current_scope_id()));
-    let mut state = use_signal(|| try_consume_context::<ChatState>().unwrap_or_default());
-    let task = use_signal(|| None::<Task>);
+    #[cfg(feature = "desktop")]
+    let has_desktop_history_context = try_consume_context::<crate::DesktopChatHistory>().is_some();
+    #[cfg(not(feature = "desktop"))]
+    let has_desktop_history_context = false;
+    let local_history_enabled = super::history::local_history_enabled(has_desktop_history_context);
+    let mut state = use_signal(|| {
+        if let Some(initial) = try_consume_context::<ChatState>() {
+            return initial;
+        }
+        if local_history_enabled {
+            match super::history::load_state() {
+                Ok(Some(state)) => return state,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "加载本地 Chat 对话记录失败"),
+            }
+        }
+        ChatState::default()
+    });
+    let task = use_signal(Vec::<(u64, Task)>::new);
     use_context_provider(|| GenerationTask(task));
     let mut preparation_task = use_signal(|| None::<(u64, Task)>);
     use_context_provider(|| PreparationTask(preparation_task));
+    let mut history_save_task = use_signal(|| None::<Task>);
+    let last_saved_history = use_signal(|| state.read().history_snapshot());
+    let last_saved_user_messages = use_signal(|| state.read().history_user_message_count());
+    use_effect(move || {
+        let (is_generating, user_message_count) = {
+            let snapshot = state.read();
+            (
+                snapshot.is_generating(),
+                snapshot.history_user_message_count(),
+            )
+        };
+        if !local_history_enabled {
+            return;
+        }
+        let previous_user_message_count = *last_saved_user_messages.peek();
+        let new_user_message = user_message_count > previous_user_message_count;
+        if let Some(task) = history_save_task.peek().as_ref() {
+            task.cancel();
+        }
+        let mut last_saved_history = last_saved_history;
+        let mut last_saved_user_messages = last_saved_user_messages;
+        let save_task = spawn(async move {
+            // 新问题及非流式变更立即落盘；仅对连续到达的回复增量做短暂合并。
+            if is_generating && !new_user_message {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let snapshot = state.read().history_snapshot();
+            if *last_saved_history.read() == snapshot {
+                return;
+            }
+            match super::history::save(snapshot.clone()).await {
+                Ok(()) => {
+                    last_saved_history.set(snapshot);
+                    last_saved_user_messages.set(user_message_count);
+                }
+                Err(error) => tracing::warn!(%error, "保存本地 Chat 对话记录失败"),
+            }
+        });
+        history_save_task.set(Some(save_task));
+    });
+    use_effect(move || {
+        let snapshot = state.read();
+        if !snapshot.preference_loading() {
+            return;
+        }
+        let backend = consume_context::<BackendHandle>().0;
+        spawn(async move {
+            let serialized = match load_saved_preference().await {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(%error, "读取本机 Chat 模型偏好失败");
+                    state.with_mut(ChatState::finish_preference_load);
+                    return;
+                }
+            };
+            let Some(serialized) = serialized else {
+                state.with_mut(ChatState::finish_preference_load);
+                return;
+            };
+            let preference: SavedModelPreference =
+                match serde_json::from_str::<SavedModelPreference>(&serialized) {
+                    Ok(preference) if preference.is_valid() => preference,
+                    Ok(_) => {
+                        tracing::warn!("本机 Chat 模型偏好校验失败，已忽略");
+                        remove_saved_preference();
+                        state.with_mut(ChatState::finish_preference_load);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "本机 Chat 模型偏好格式无效，已忽略");
+                        remove_saved_preference();
+                        state.with_mut(ChatState::finish_preference_load);
+                        return;
+                    }
+                };
+            let Some(id) = state.with_mut(|value| value.begin_saved_restore(preference.clone()))
+            else {
+                state.with_mut(ChatState::finish_preference_load);
+                return;
+            };
+            let result = backend.restore_catalog_model(preference).await;
+            let restart = state.with_mut(|value| value.finish_saved_restore(id, result));
+            if let Some(run_id) = restart {
+                let saved = state.read().saved_preference().cloned();
+                let persisted = match saved {
+                    Some(preference) => write_saved_preference(&preference).await,
+                    None => Err("恢复偏好已失效".into()),
+                };
+                if let Err(error) = persisted {
+                    tracing::warn!(%error, "无法持久化自动恢复保护，停止自动部署");
+                    state.with_mut(|value| value.block_saved_auto_restore(run_id));
+                } else {
+                    spawn_preparation(state, run_id);
+                }
+            } else {
+                persist_current_preference(state);
+            }
+        });
+    });
     use_effect(move || {
         let active = state
             .read()
@@ -79,13 +230,16 @@ pub fn ChatHome() -> Element {
     } else {
         "chat-sidebar open"
     };
+    let active_conversation_id = snapshot
+        .active_conversation()
+        .map(|conversation| conversation.id.clone())
+        .unwrap_or_default();
 
     use_effect(move || {
-        // 读取信号建立响应式依赖，后续状态变化时重新执行自动滚动。
+        // 新内容到达时维持底部跟随；用户上滑后不抢回历史阅读位置。
         let _state_snapshot = state.read();
         spawn(async move {
-            let script = "const scroller = document.querySelector('.chat-message-scroll'); if (scroller) scroller.scrollTop = scroller.scrollHeight;";
-            if let Err(error) = dioxus::document::eval(script).await {
+            if let Err(error) = dioxus::document::eval(CHAT_SCROLL_SCRIPT).await {
                 tracing::debug!(%error, "Chat 消息区自动滚动失败");
             }
         });
@@ -109,7 +263,11 @@ pub fn ChatHome() -> Element {
                                 || modifiers.contains(Modifiers::META)) =>
                     {
                         event.prevent_default();
-                        if !state.read().is_busy() {
+                        let can_start = {
+                            let snapshot = state.read();
+                            !snapshot.is_preparation_busy() && !snapshot.status_loading()
+                        };
+                        if can_start {
                             new_conversation_from_ui(state);
                         }
                     }
@@ -125,14 +283,15 @@ pub fn ChatHome() -> Element {
                 }
             }
             aside { class: sidebar_class,
-                div { class: "chat-sidebar-header",
-                    a { class: "chat-brand", href: "/home", aria_label: "BurnCloud Chat 首页",
-                        span { class: "chat-brand-logo", Logo { size: 20 } }
+                div { class: "chat-sidebar-header desktop-drag-region", onmousedown: start_chat_window_drag,
+                    a { class: "chat-brand desktop-no-drag", onmousedown: stop_chat_window_drag, href: "/home", aria_label: "BurnCloud Chat 首页",
+                        span { class: "chat-brand-logo", Logo { size: 36 } }
                         strong { "BurnCloud" }
                     }
                     if !snapshot.sidebar_collapsed() {
                         button {
-                            class: "chat-icon-button",
+                            class: "chat-icon-button desktop-no-drag",
+                            onmousedown: stop_chat_window_drag,
                             r#type: "button",
                             aria_label: "折叠侧边栏",
                             aria_pressed: "false",
@@ -146,7 +305,7 @@ pub fn ChatHome() -> Element {
                         class: "chat-conversation-new",
                         r#type: "button",
                         aria_label: "新建会话",
-                        disabled: snapshot.is_busy(),
+                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
                         onclick: move |_| new_conversation_from_ui(state),
                         Icon { name: IconName::Plus, size: 14 }
                         span { "新会话" }
@@ -163,11 +322,9 @@ pub fn ChatHome() -> Element {
                                     button {
                                         class: "chat-conversation-select",
                                         r#type: "button",
-                                        disabled: snapshot.is_busy(),
+                                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
                                         aria_current: if active { "page" } else { "false" },
-                                        onclick: move |_| {
-                                            state.with_mut(|value| value.select_conversation(&conversation_id));
-                                        },
+                                        onclick: move |_| select_conversation_from_ui(state, conversation_id.clone()),
                                         Icon { name: IconName::Bot, size: 14 }
                                         span { class: "chat-conversation-title", {conversation.title.clone()} }
                                     }
@@ -199,10 +356,12 @@ pub fn ChatHome() -> Element {
                     }
                 }
                 section { class: "chat-content",
-                    div { class: "chat-message-scroll",
+                    div {
+                        class: "chat-message-scroll",
+                        "data-conversation-id": active_conversation_id,
                         if let Some(conversation) = snapshot.active_conversation() {
                             if conversation.messages.is_empty() {
-                                EmptyConversation {}
+                                EmptyConversation { preference_loading: snapshot.preference_loading() }
                             } else {
                                 div { class: "chat-thread",
                                     for (index, message) in conversation.messages.iter().enumerate() {
@@ -218,7 +377,7 @@ pub fn ChatHome() -> Element {
                                 }
                             }
                         } else {
-                            EmptyConversation {}
+                            EmptyConversation { preference_loading: snapshot.preference_loading() }
                         }
                     }
                     ChatComposer {
@@ -238,7 +397,11 @@ fn ModelSelector(state: Signal<ChatState>, selected_model: Option<ChatModel>) ->
     let model_name = selected_model
         .as_ref()
         .map(|model| model.name.as_str())
-        .unwrap_or("请输入模型名称");
+        .unwrap_or(if snapshot.preference_loading() {
+            "正在恢复上次选择…"
+        } else {
+            "请输入模型名称"
+        });
     let ready = selected_model
         .as_ref()
         .is_some_and(|model| snapshot.is_model_ready(model.id()));
@@ -255,7 +418,7 @@ fn ModelSelector(state: Signal<ChatState>, selected_model: Option<ChatModel>) ->
             button {
                 class: "chat-model-trigger", r#type: "button",
                 aria_haspopup: "dialog", aria_expanded: snapshot.model_menu_open(),
-                disabled: snapshot.is_busy(),
+                disabled: snapshot.is_busy() || snapshot.status_loading() || snapshot.preference_loading(),
                 onclick: move |_| state.with_mut(ChatState::toggle_model_menu),
                 span { class: if ready { "chat-online-dot" } else { "chat-online-dot pending" } }
                 strong { {model_name} }
@@ -268,7 +431,10 @@ fn ModelSelector(state: Signal<ChatState>, selected_model: Option<ChatModel>) ->
                 }
                 div { class: "chat-model-menu chat-model-search", role: "dialog", aria_label: "模型搜索与推理强度",
                     CatalogPicker { state, on_confirm: move |run_id| {
-                        if let Some(run_id) = run_id { spawn_preparation(state, run_id); }
+                        if let Some(run_id) = run_id {
+                            persist_current_preference(state);
+                            spawn_preparation(state, run_id);
+                        }
                         focus_element(".chat-composer textarea");
                     } }
                     div { class: "chat-reasoning-heading", "推理强度" span { {reasoning_effort.label()} } }
@@ -379,6 +545,8 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
     } else {
         preparation.progress_ratio()
     };
+    let completed_size = format_bytes(preparation.completed_bytes);
+    let total_size = preparation.total_bytes.map(format_bytes);
     let variants: Vec<_> = preparation
         .model
         .variants
@@ -438,8 +606,16 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
                     div { class: "chat-preparation-progress",
                         if let Some(percent) = progress {
                             progress { max: 100, value: percent, aria_label: format!("进度：{}", stage.label()) }
-                            span { if stage == PreparationStage::Downloading { "{percent:.1}% · {preparation.completed_bytes} B" } else { "{percent:.0}%" } }
-                        } else { progress { aria_label: "下载进行中" } span { "已接收 {preparation.completed_bytes} B" } }
+                            span {
+                                if stage == PreparationStage::Downloading {
+                                    if let Some(total) = total_size.as_deref() {
+                                        "{percent:.1}% · {completed_size} / {total}"
+                                    } else {
+                                        "{percent:.1}% · {completed_size}"
+                                    }
+                                } else { "{percent:.0}%" }
+                            }
+                        } else { progress { aria_label: "下载进行中" } span { "已接收 {completed_size}" } }
                     }
                 }
                 if stage == PreparationStage::SelectingVariant {
@@ -448,7 +624,10 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
                             button {
                                 class: "chat-variant", r#type: "button", disabled: !active,
                                 onclick: move |_| {
-                                    if state.with_mut(|value| value.choose_variant(run_id, &variant.id)) { spawn_preparation(state, run_id); }
+                                    if state.with_mut(|value| value.choose_variant(run_id, &variant.id)) {
+                                        persist_current_preference(state);
+                                        spawn_preparation(state, run_id);
+                                    }
                                 },
                                 span {
                                     strong { {variant.quantization} }
@@ -519,12 +698,12 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
 }
 
 #[component]
-fn EmptyConversation() -> Element {
+fn EmptyConversation(preference_loading: bool) -> Element {
     rsx! {
         div { class: "chat-empty-state",
             div { class: "chat-empty-logo", Logo { size: 28 } }
-            h1 { "请输入模型名称" }
-            p { "先选择模型，再发送消息。模型准备就绪后即可开始对话。" }
+            h1 { if preference_loading { "正在恢复上次选择…" } else { "请输入模型名称" } }
+            p { if preference_loading { "正在查询本机保存的模型及其部署状态。" } else { "先选择模型，再发送消息。模型准备就绪后即可开始对话。" } }
         }
     }
 }
@@ -544,6 +723,15 @@ fn ChatMessageView(
     let content = message.content.clone();
     let thinking_conversation_id = conversation_id.clone();
     let copy_conversation_id = conversation_id.clone();
+    let retry_conversation_id = conversation_id.clone();
+    let retryable = message.error.is_some()
+        && state
+            .read()
+            .can_retry_generation(&conversation_id, message_index);
+    let continue_incomplete = message.error.as_ref().is_some_and(|error| {
+        error.kind == ErrorKind::Incomplete
+            || (error.kind == ErrorKind::ContextBudget && !message.content.is_empty())
+    });
     let message_class = if is_user {
         "chat-message user"
     } else {
@@ -553,7 +741,7 @@ fn ChatMessageView(
     rsx! {
         article { class: message_class,
             if !is_user {
-                div { class: "chat-message-avatar assistant-avatar", Logo { size: 16 } }
+                div { class: "chat-message-avatar assistant-avatar", Logo { size: 28 } }
             }
             div { class: "chat-message-body",
                 if !is_user {
@@ -595,6 +783,21 @@ fn ChatMessageView(
                     }
                     if !message.streaming {
                         div { class: "chat-metrics-row",
+                                if retryable {
+                                    button {
+                                        class: "chat-message-retry",
+                                        r#type: "button",
+                                        aria_label: "重试失败的本轮对话",
+                                        onclick: move |_| {
+                                            if let Some(plan) = state.with_mut(|value| {
+                                                value.retry_generation(&retry_conversation_id, message_index)
+                                            }) {
+                                                spawn_stream(state, plan);
+                                            }
+                                        },
+                                        if continue_incomplete { "继续回复" } else { "重试本轮" }
+                                    }
+                                }
                                 if let Some(metrics) = message.metrics { InferenceMetricsView { metrics } }
                                 button {
                                     class: "chat-message-copy",
@@ -650,7 +853,11 @@ fn ChatComposer(
     let model_name = selected_model
         .as_ref()
         .map(|model| model.name.as_str())
-        .unwrap_or("尚未选择");
+        .unwrap_or(if snapshot.preference_loading() {
+            "正在恢复上次选择…"
+        } else {
+            "尚未选择"
+        });
     let can_send = snapshot.can_send();
     let composer_key = format!(
         "{}-{}",
@@ -658,55 +865,67 @@ fn ChatComposer(
             .active_conversation()
             .map(|conversation| conversation.id.as_str())
             .unwrap_or("no-conversation"),
-        snapshot.is_busy(),
+        snapshot.draft_revision(),
     );
 
     rsx! {
-        div { class: "chat-composer-area",
-            div { class: "chat-composer-inner",
-                if snapshot.status_loading() { p { role: "status", "正在查询模型状态…" } }
-                if let Some(error) = snapshot.status_error() {
-                    p { role: "alert", "{error}" }
-                    button { r#type: "button", aria_label: "重试状态查询", onclick: move |_| { let id = state.read().selected_model_id().map(str::to_string); if let Some(id) = id { select_model(state, id); } }, "重试状态查询" }
-                }
-                div {
-                    // 发送状态变化时重建编辑区域，避免浏览器保留已发送的编辑值。
-                    key: "{composer_key}",
-                    class: "chat-composer",
-                    textarea {
-                        rows: 1,
-                        value: snapshot.draft().to_string(),
-                        placeholder: format!("输入消息或指令（Shift + Enter 换行）· 当前模型: {model_name}"),
-                        aria_label: "输入消息或指令",
-                        disabled: snapshot.is_busy(),
-                        oninput: move |event| state.with_mut(|value| value.set_draft(event.value())),
-                        // LiveView 的事件经 WebSocket 传递，先在浏览器侧阻止 Enter 的默认换行。
-                        "onkeydown": LIVEVIEW_ENTER_PREVENT_DEFAULT,
-                        onkeydown: move |event| {
-                            if event.key() == Key::Escape {
-                                state.with_mut(ChatState::close_menus);
-                            } else if event.key() == Key::Enter
-                                && !event.modifiers().contains(Modifiers::SHIFT)
-                            {
-                                event.prevent_default();
-                                if state.read().can_send() {
-                                    on_send.call(());
-                                }
-                            }
-                        },
+            div { class: "chat-composer-area",
+                div { class: "chat-composer-inner",
+                    if snapshot.status_loading() { p { role: "status", "正在查询模型状态…" } }
+                    if let Some(status) = snapshot.generation_status() {
+                        p { class: "chat-generation-status", role: "status", aria_live: "polite", "{status}" }
                     }
-                    div { class: "chat-composer-footer",
-                        ModelSelector { state, selected_model: selected_model.clone() }
-                        if snapshot.is_generating() {
+                    if let Some(notice) = snapshot.generation_notice() {
+                        p { class: "chat-generation-notice", role: "alert", aria_live: "polite", "{notice}" }
+                    }
+                    if let Some(error) = snapshot.status_error() {
+                        p { role: "alert", "{error}" }
+                        button {
+                            r#type: "button", aria_label: "重试状态查询",
+                            onclick: move |_| retry_saved_model(state),
+                            "重试状态查询"
+                        }
+                        if snapshot.manual_preparation_allowed() {
                             button {
-                                class: "chat-send-button chat-stop-button",
-                                r#type: "button",
-                                aria_label: "停止生成",
-                                title: "停止生成",
-                                onclick: move |_| stop_generation(state),
-                                Icon { name: IconName::Stop, size: 14 }
+                                r#type: "button", aria_label: "手动重新准备模型",
+                                onclick: move |_| {
+                                    if let Some(run_id) = state.with_mut(ChatState::start_saved_preparation_manually) {
+                                        persist_current_preference(state);
+                                        spawn_preparation(state, run_id);
+                                    }
+                                },
+                                "手动重新准备模型"
                             }
-                        } else {
+                        }
+                    }
+                    div {
+                        // 发送状态变化时重建编辑区域，避免浏览器保留已发送的编辑值。
+                        key: "{composer_key}",
+                        class: "chat-composer",
+                        textarea {
+                            rows: 1,
+                            value: snapshot.draft().to_string(),
+                            placeholder: format!("输入消息或指令（Shift + Enter 换行）· 当前模型: {model_name}"),
+                            aria_label: "输入消息或指令",
+                            disabled: snapshot.is_preparation_busy(),
+                            oninput: move |event| state.with_mut(|value| value.set_draft(event.value())),
+                            // LiveView 的事件经 WebSocket 传递，先在浏览器侧阻止 Enter 的默认换行。
+                            "onkeydown": LIVEVIEW_ENTER_PREVENT_DEFAULT,
+                            onkeydown: move |event| {
+                                if event.key() == Key::Escape {
+                                    state.with_mut(ChatState::close_menus);
+                                } else if event.key() == Key::Enter
+                                    && !event.modifiers().contains(Modifiers::SHIFT)
+                                {
+                                    event.prevent_default();
+                                    if state.read().can_send() {
+                                        on_send.call(());
+                                    }
+                                }
+                            },
+                        }
+                        div { class: "chat-composer-footer",
+                            ModelSelector { state, selected_model: selected_model.clone() }
                             button {
                                 class: "chat-send-button",
                                 r#type: "button",
@@ -716,10 +935,19 @@ fn ChatComposer(
                                 onclick: move |_| on_send.call(()),
                                 Icon { name: IconName::Send, size: 14 }
                             }
+                            if snapshot.is_active_conversation_generating() {
+                                button {
+                                    class: "chat-send-button chat-stop-button",
+                                    r#type: "button",
+                                    aria_label: "取消等待或停止生成",
+                                    title: "取消等待或停止生成",
+                                    onclick: move |_| stop_generation(state),
+                                    Icon { name: IconName::Stop, size: 14 }
+                                }
+                            }
                         }
                     }
                 }
-            }
         }
     }
 }
@@ -738,6 +966,10 @@ fn new_conversation_from_ui(mut state: Signal<ChatState>) {
     });
 }
 
+fn select_conversation_from_ui(mut state: Signal<ChatState>, conversation_id: String) {
+    state.with_mut(|value| value.select_conversation(&conversation_id));
+}
+
 fn start_generation(mut state: Signal<ChatState>) {
     match state.with_mut(ChatState::send_message) {
         Some(ChatAction::Generate(plan)) => spawn_stream(state, plan),
@@ -752,6 +984,94 @@ fn focus_element(selector: &'static str) {
             dioxus::document::eval(&format!("document.querySelector('{selector}')?.focus();")).await
         {
             tracing::debug!(%error, "Chat 焦点切换失败");
+        }
+    });
+}
+
+async fn load_saved_preference() -> Result<Option<String>, String> {
+    let script = format!(
+        "try {{ return localStorage.getItem({MODEL_PREFERENCE_STORAGE_KEY:?}) || ''; }} catch (_) {{ return ''; }}"
+    );
+    dioxus::document::eval(&script)
+        .join::<String>()
+        .await
+        .map(|value| (!value.is_empty()).then_some(value))
+        .map_err(|error| error.to_string())
+}
+
+fn persist_current_preference(state: Signal<ChatState>) {
+    if let Some(preference) = state.read().saved_preference().cloned() {
+        persist_model_preference(preference);
+    }
+}
+
+async fn write_saved_preference(preference: &SavedModelPreference) -> Result<(), String> {
+    let serialized = serde_json::to_string(preference).map_err(|error| error.to_string())?;
+    let script = format!(
+        "try {{ localStorage.setItem({MODEL_PREFERENCE_STORAGE_KEY:?}, {serialized:?}); return 'saved'; }} catch (_) {{ return 'failed'; }}"
+    );
+    match dioxus::document::eval(&script)
+        .join::<String>()
+        .await
+        .map_err(|error| error.to_string())?
+        .as_str()
+    {
+        "saved" => Ok(()),
+        _ => Err("浏览器拒绝写入本机模型偏好".into()),
+    }
+}
+
+async fn persist_current_preference_now(state: Signal<ChatState>) -> Result<(), String> {
+    let preference = state
+        .read()
+        .saved_preference()
+        .cloned()
+        .ok_or_else(|| "本机模型偏好不存在".to_string())?;
+    write_saved_preference(&preference).await
+}
+
+fn persist_model_preference(preference: SavedModelPreference) {
+    spawn(async move {
+        if let Err(error) = write_saved_preference(&preference).await {
+            tracing::warn!(%error, "写入本机模型偏好失败");
+        }
+    });
+}
+
+fn remove_saved_preference() {
+    let script = format!(
+        "try {{ localStorage.removeItem({MODEL_PREFERENCE_STORAGE_KEY:?}); }} catch (error) {{ console.warn('无法清理本机模型选择', error); }}"
+    );
+    spawn(async move {
+        if let Err(error) = dioxus::document::eval(&script).await {
+            tracing::debug!(%error, "清理无效本机模型偏好失败");
+        }
+    });
+}
+
+fn retry_saved_model(mut state: Signal<ChatState>) {
+    let retry = state.with_mut(ChatState::begin_saved_retry);
+    let Some((id, preference)) = retry else {
+        let model_id = state.read().selected_model_id().map(str::to_string);
+        if let Some(model_id) = model_id {
+            select_model(state, model_id);
+        }
+        return;
+    };
+    let backend = consume_context::<BackendHandle>().0;
+    let owner = consume_context::<ChatScope>().0;
+    Runtime::current().spawn(owner, async move {
+        let result = backend.restore_catalog_model(preference).await;
+        let restart = state.with_mut(|value| value.finish_saved_restore(id, result));
+        if let Some(run_id) = restart {
+            if let Err(error) = persist_current_preference_now(state).await {
+                tracing::warn!(%error, "无法持久化自动恢复保护，停止自动部署");
+                state.with_mut(|value| value.block_saved_auto_restore(run_id));
+            } else {
+                spawn_preparation(state, run_id);
+            }
+        } else {
+            persist_current_preference(state);
         }
     });
 }
@@ -775,6 +1095,10 @@ fn cancel_preparation(mut state: Signal<ChatState>, run_id: u64) {
         .is_some_and(|preparation| preparation.run_id == run_id && preparation.stage.is_running());
     if !active {
         return;
+    }
+    if let Some(preference) = state.with_mut(|value| value.mark_saved_deployment_cancelled(run_id))
+    {
+        persist_model_preference(preference);
     }
     let task_id = state.with_mut(|value| value.request_preparation_cancel(run_id));
     let mut preparation_task = consume_context::<PreparationTask>().0;
@@ -839,38 +1163,46 @@ fn spawn_preparation(mut state: Signal<ChatState>, run_id: u64) {
                 })
             };
             state.with_mut(|value| value.finish_model_resolution(run_id, result));
-        } else {
-            let request = state.read().initialization_request(run_id);
-            if let Some(request) = request {
-                let callback =
-                    move |event| state.with_mut(|value| value.preparation_event(run_id, event));
-                let is_catalog = request.model.catalog_selection.is_some();
-                let result = backend
-                    .initialize(request.clone(), Box::new(callback))
-                    .await;
-                let plan = match result {
-                    Ok(prepared) if is_catalog => {
-                        if state.with_mut(|value| value.begin_catalog_deployment(run_id, &prepared))
-                        {
-                            let result = backend
-                                .deploy_catalog_model(request.clone(), prepared.clone())
-                                .await;
-                            state.with_mut(|value| {
-                                value.finish_catalog_deployment(
-                                    run_id,
-                                    prepared,
-                                    result.map(|_| ()),
-                                )
-                            })
-                        } else {
-                            None
-                        }
+        }
+        // 恢复时解析结果可能已按已保存的 Variant 自动进入下载阶段；普通解析仍等待用户选择。
+        let request = state.read().initialization_request(run_id);
+        if let Some(request) = request {
+            let callback =
+                move |event| state.with_mut(|value| value.preparation_event(run_id, event));
+            let is_catalog = request.model.catalog_selection.is_some();
+            let result = backend
+                .initialize(request.clone(), Box::new(callback))
+                .await;
+            let plan = match result {
+                Ok(prepared) if is_catalog => {
+                    if state.with_mut(|value| value.begin_catalog_deployment(run_id, &prepared)) {
+                        let mut callback_state = state;
+                        let task_created: Callback<String> = Box::new(move |task_id| {
+                            if callback_state
+                                .with_mut(|value| value.set_saved_deployment_task(run_id, task_id))
+                            {
+                                persist_current_preference(callback_state);
+                            }
+                        });
+                        let result = backend
+                            .deploy_catalog_model(request.clone(), prepared.clone(), task_created)
+                            .await;
+                        state.with_mut(|value| match result {
+                            Ok(deployed) => {
+                                value.finish_catalog_deployment(run_id, deployed, Ok(()))
+                            }
+                            Err(error) => {
+                                value.finish_catalog_deployment(run_id, prepared, Err(error))
+                            }
+                        })
+                    } else {
+                        None
                     }
-                    other => state.with_mut(|value| value.finish_preparation(run_id, other)),
-                };
-                if let Some(plan) = plan {
-                    spawn_stream(state, plan);
                 }
+                other => state.with_mut(|value| value.finish_preparation(run_id, other)),
+            };
+            if let Some(plan) = plan {
+                spawn_stream(state, plan);
             }
         }
         if task.peek().as_ref().is_some_and(|(id, _)| *id == run_id) {
@@ -883,7 +1215,9 @@ fn spawn_preparation(mut state: Signal<ChatState>, run_id: u64) {
 fn spawn_stream(mut state: Signal<ChatState>, plan: GenerationPlan) {
     let backend = consume_context::<BackendHandle>().0;
     let owner = consume_context::<ChatScope>().0;
-    let mut task = consume_context::<GenerationTask>().0;
+    let mut tasks = consume_context::<GenerationTask>().0;
+    let mut completed_tasks = tasks;
+    let task_id = plan.generation_id;
     let callback_plan = plan.clone();
     let handle = Runtime::current().spawn(owner, async move {
         let result = backend
@@ -895,17 +1229,30 @@ fn spawn_stream(mut state: Signal<ChatState>, plan: GenerationPlan) {
             )
             .await;
         state.with_mut(|value| value.complete_generation(&plan, result));
-        task.set(None);
+        completed_tasks.with_mut(|tasks| tasks.retain(|(id, _)| *id != task_id));
     });
-    task.set(Some(handle));
+    tasks.with_mut(|tasks| tasks.push((task_id, handle)));
 }
 
 fn stop_generation(mut state: Signal<ChatState>) {
-    // 先使编号失效，再销毁 future，保留已经收到的正文与思考。
-    state.with_mut(ChatState::interrupt_generation);
-    let mut task = consume_context::<GenerationTask>().0;
-    let handle = task.take();
-    if let Some(handle) = handle {
+    let generation_ids = state.with_mut(ChatState::interrupt_active_generations);
+    if generation_ids.is_empty() {
+        return;
+    }
+    let mut tasks = consume_context::<GenerationTask>().0;
+    let handles = tasks.with_mut(|tasks| {
+        let mut handles = Vec::with_capacity(generation_ids.len());
+        let mut index = 0;
+        while index < tasks.len() {
+            if generation_ids.contains(&tasks[index].0) {
+                handles.push(tasks.remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+        handles
+    });
+    for handle in handles {
         handle.cancel();
     }
 }

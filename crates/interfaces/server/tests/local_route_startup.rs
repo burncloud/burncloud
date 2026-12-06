@@ -26,7 +26,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -259,10 +259,18 @@ fn client() -> reqwest::Client {
 }
 
 async fn chat(server: &ServerProcess, model: &str) -> reqwest::Response {
+    chat_with_content(server, model, "hello").await
+}
+
+async fn chat_with_content(
+    server: &ServerProcess,
+    model: &str,
+    content: &str,
+) -> reqwest::Response {
     client()
         .post(format!("{}/v1/chat/completions", server.base))
         .bearer_auth("sk-burncloud-demo")
-        .json(&json!({"model":model,"messages":[{"role":"user","content":"hello"}]}))
+        .json(&json!({"model":model,"messages":[{"role":"user","content":content}]}))
         .send()
         .await
         .unwrap()
@@ -283,6 +291,7 @@ struct ModelServer {
     ready: Arc<AtomicBool>,
     probes: Arc<AtomicUsize>,
     chats: Arc<AtomicUsize>,
+    received_contents: Arc<Mutex<Vec<String>>>,
     release_stream: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -292,9 +301,11 @@ impl ModelServer {
         let ready = Arc::new(AtomicBool::new(false));
         let probes = Arc::new(AtomicUsize::new(0));
         let chats = Arc::new(AtomicUsize::new(0));
+        let received_contents = Arc::new(Mutex::new(Vec::new()));
         let state = ready.clone();
         let counter = probes.clone();
         let chat_counter = chats.clone();
+        let content_records = received_contents.clone();
         let release_stream = Arc::new(tokio::sync::Notify::new());
         let stream_gate = release_stream.clone();
         let app = Router::new().route("/v1/models", get(move || {
@@ -308,6 +319,12 @@ impl ModelServer {
         })).route("/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
             assert!(!headers.contains_key("authorization"));
             chat_counter.fetch_add(1, Ordering::SeqCst);
+            content_records.lock().unwrap().push(
+                body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
             let stream_gate = stream_gate.clone();
             async move {
                 if body.get("stream").and_then(Value::as_bool) == Some(true) {
@@ -336,6 +353,7 @@ impl ModelServer {
             ready,
             probes,
             chats,
+            received_contents,
             release_stream,
             task,
         }
@@ -453,6 +471,26 @@ async fn normal_server_routes_ready_model_reconciles_restart_residue() {
 }
 
 #[tokio::test]
+async fn local_router_forwards_chinese_and_emoji_chat_body_as_valid_json() {
+    let fixture = Fixture::new().await;
+    let model = ModelServer::new().await;
+    let raw = config(&model.url, &[MODEL]);
+    let mut server = fixture.start(Some(&raw));
+    server.ready().await;
+    fixture.wait_for_count(1).await;
+
+    let response = chat_with_content(&server, MODEL, "你好🙂").await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert_eq!(
+        model.received_contents.lock().unwrap().as_slice(),
+        &["你好🙂".to_owned()]
+    );
+
+    server.stop().await;
+    fixture.db.get_connection().unwrap().pool().close().await;
+}
+
+#[tokio::test]
 async fn normal_server_does_not_retry_failed_attach_after_database_recovers() {
     let fixture = Fixture::new().await;
     let model = ModelServer::new().await;
@@ -550,7 +588,7 @@ async fn deployment_receipt_is_reprobed_before_mount_and_streams_keep_capacity()
     let fixture = Fixture::new().await;
     let model = ModelServer::new().await;
     let raw = deployment_result(&model.url, DEPLOYED).to_string();
-    let mut server = fixture.start_options(None, Some(&raw), None, "{}");
+    let mut server = fixture.start_options(None, Some(&raw), Some("1"), "{}");
     server.ready().await;
     server
         .wait_for_log("local route startup probe failed", 1)

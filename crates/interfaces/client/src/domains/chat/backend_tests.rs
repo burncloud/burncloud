@@ -616,7 +616,7 @@ fn changed_artifact_identity_invalidates_only_that_version_and_generation_uses_c
     state.set_draft("不得使用旧摘要版本".into());
     let plan = state.begin_generation().expect("另一版本仍可用");
     assert_eq!(plan.request.prepared.variant.id, "q8");
-    state.interrupt_generation();
+    drop(state.interrupt_active_generations());
     model.variants[1].expected_sha256 = model.variants[0].expected_sha256.clone();
     state.set_test_models(vec![model]);
     assert!(!state.is_model_ready(MODEL));

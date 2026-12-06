@@ -35,6 +35,10 @@ Request → Axum Router
 
 `crates/interfaces/server/src/api/` 下 7 个模块:auth, channel, group, log, monitor, token, user
 
+### Node 模型部署接口
+
+现有 `POST /api/node/models/deployments` 与 `GET /api/node/models/deployments/{task_id}` 提供异步部署任务管理。任务快照包含 `model`、`source`、`revision`、`variant_id` 和 `checksum`，客户端据此核对完整制品身份；`ready_to_chat` 仅在当前模型进程健康且路由可用时为真。
+
 ## Sources
 
 - `crates/interfaces/server/src/lib.rs` — 应用构建和启动

@@ -1,10 +1,11 @@
 //! 聊天模块内部的接口数据契约与纯资源比较；不生成外部能力结果。
 
 use super::state::ReasoningEffort;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 字节与 GiB 的展示换算基数。
 pub(super) const GIB: u64 = 1024 * 1024 * 1024;
+const KIB: u64 = 1024;
 
 /// 模型身份与显示名称分离，更新时间采用可排序的 ISO 日期或时间。
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +90,23 @@ impl ModelVariant {
 }
 /// 只在展示边界转换单位。
 pub(super) fn gib(bytes: u64) -> String {
-    format!("{}", bytes as f64 / GIB as f64)
+    format!("{:.2}", bytes as f64 / GIB as f64)
+}
+
+/// 将下载字节数转换为适合界面阅读的二进制单位，并保留两位小数。
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= KIB as f64 && unit < UNITS.len() - 1 {
+        value /= KIB as f64;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
 }
 /// 未知资源使用明确的文字，而非零或充足。
 pub(super) fn resource_label(bytes: Option<u64>) -> String {
@@ -316,6 +333,7 @@ pub(super) enum ErrorKind {
     InvalidParameter,
     NotFound,
     NotConnected,
+    AuthenticationFailed,
     InsufficientResources,
     VerificationFailed,
     #[allow(
@@ -328,6 +346,8 @@ pub(super) enum ErrorKind {
         reason = "接口契约要求保留执行错误，故障只由独立测试替身注入"
     )]
     ExecutionFailed,
+    Incomplete,
+    ContextBudget,
     InvalidResult,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,14 +380,19 @@ pub(super) struct GenerationRequest {
     pub(super) prepared: PreparedModel,
     pub(super) messages: Vec<HistoryMessage>,
     pub(super) reasoning_effort: ReasoningEffort,
+    pub(super) continue_incomplete: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum GenerationEvent {
     Content(String),
     Thinking(String),
+    Status(String),
+    Notice(String),
+    ReplaceContent(String),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum MessageRole {
     User,
     Assistant,
@@ -375,7 +400,8 @@ pub(super) enum MessageRole {
 }
 
 /// 后端可选返回的推理指标；缺失时不补造。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InferenceMetrics {
     pub(super) tokens_per_second: f32,
     pub(super) ttft_ms: u32,
@@ -385,7 +411,7 @@ pub(super) struct InferenceMetrics {
     pub(super) completion_tokens: u32,
 }
 
-/// 复用消息列表承载流程卡片，关闭后仍保留结果摘要。
+/// 复用消息列表承载流程卡片，关闭后仍保留结果摘要；对话轮次记录其生成工件身份。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ChatMessage {
     pub(super) role: MessageRole,
@@ -397,13 +423,34 @@ pub(super) struct ChatMessage {
     pub(super) metrics: Option<InferenceMetrics>,
     pub(super) error: Option<ChatError>,
     pub(super) preparation: Option<Preparation>,
+    /// 用户/助手轮次所属的模型制品；准备流程卡片没有该身份。
+    pub(super) model_identity: Option<ConversationModelIdentity>,
 }
 
-/// 当前客户端会话内的聊天记录，不落盘。
+/// 完整模型工件身份，用于隔离同一会话内不同模型的上下文。
+///
+/// # Examples
+/// 同一目录模型但 Variant 或 SHA-256 摘要变化时，会话身份也随之变化。
+///
+/// # Notes
+/// 用于显示会话所用模型；历史可保存该非敏感身份摘要，但不保存本地路径或访问凭据。
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConversationModelIdentity {
+    pub(super) model_id: String,
+    pub(super) variant_id: String,
+    pub(super) artifact_source: String,
+    pub(super) expected_sha256: String,
+    pub(super) actual_sha256: String,
+}
+
+/// 当前浏览器本地保存的聊天会话记录；具体持久化格式由 Chat 历史快照负责。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ChatConversation {
     pub(super) id: String,
     pub(super) title: String,
     pub(super) model_id: Option<String>,
+    /// 最近选用的完整模型制品；历史轮次以各自消息上的身份为准。
+    pub(super) model_identity: Option<ConversationModelIdentity>,
     pub(super) messages: Vec<ChatMessage>,
 }

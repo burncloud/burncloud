@@ -67,6 +67,19 @@ fn policies_reject_unknown_mismatched_and_duplicate_groups() {
     }
 }
 
+#[test]
+fn selection_errors_keep_machine_readable_rejection_categories() {
+    assert_eq!(SelectionError::Unavailable.code(), "no_available_channels");
+    assert_eq!(SelectionError::Unavailable.rejected_by(), "scheduler");
+    assert_eq!(SelectionError::OrderType.code(), "no_available_channels");
+    assert_eq!(SelectionError::OrderType.rejected_by(), "order_type");
+    assert_eq!(
+        SelectionError::NoComparablePrice.code(),
+        "no_comparable_price"
+    );
+    assert_eq!(SelectionError::NoComparablePrice.rejected_by(), "scheduler");
+}
+
 #[tokio::test]
 async fn priority_health_price_and_missing_quotes_obey_strict_tiers() {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -122,23 +135,25 @@ async fn priority_health_price_and_missing_quotes_obey_strict_tiers() {
         ]
         .into_iter()
         .collect(),
+        nonpositive_weight_exclusions: 0,
     };
     assert_eq!(
-        plan.pick([1, 2].into_iter(), &tracker, |_| true).unwrap(),
+        plan.pick([1, 2].into_iter(), &tracker, None, |_| true)
+            .unwrap(),
         1
     );
     assert_eq!(
-        plan.pick([1, 2].into_iter(), &tracker, |id| id != 1)
+        plan.pick([1, 2].into_iter(), &tracker, None, |id| id != 1)
             .unwrap(),
         2
     );
     plan.kind = SchedulerKind::PriceFirst;
     assert_eq!(
-        plan.pick([1, 2].into_iter(), &tracker, |_| true),
+        plan.pick([1, 2].into_iter(), &tracker, None, |_| true),
         Err(SelectionError::NoComparablePrice)
     );
     assert_eq!(
-        plan.pick([1, 2, 3].into_iter(), &tracker, |_| true)
+        plan.pick([1, 2, 3].into_iter(), &tracker, None, |_| true)
             .unwrap(),
         3
     );
@@ -146,9 +161,28 @@ async fn priority_health_price_and_missing_quotes_obey_strict_tiers() {
     tracker.record_success(1, Some("test"), 10000, None);
     tracker.record_success(3, Some("test"), 1, None);
     assert_eq!(
-        plan.pick([1, 2, 3].into_iter(), &tracker, |_| true)
+        plan.pick([1, 2, 3].into_iter(), &tracker, None, |_| true)
             .unwrap(),
         3
+    );
+    assert_eq!(
+        plan.pick([1, 3].into_iter(), &tracker, None, |_| false),
+        Err(SelectionError::Unavailable)
+    );
+    plan.candidates.get_mut(&1).unwrap().order_allowed = false;
+    plan.candidates.get_mut(&3).unwrap().order_allowed = false;
+    assert_eq!(
+        plan.pick([1, 3].into_iter(), &tracker, None, |_| true),
+        Err(SelectionError::OrderType)
+    );
+    plan.candidates.get_mut(&1).unwrap().order_allowed = true;
+    plan.candidates.get_mut(&3).unwrap().order_allowed = true;
+    plan.kind = SchedulerKind::PriceFirst;
+    plan.candidates.get_mut(&1).unwrap().price = None;
+    plan.candidates.get_mut(&3).unwrap().price = None;
+    assert_eq!(
+        plan.pick([1, 3].into_iter(), &tracker, None, |_| true),
+        Err(SelectionError::NoComparablePrice)
     );
     db.get_connection().unwrap().pool().close().await;
 }

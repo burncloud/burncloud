@@ -709,7 +709,7 @@ async fn status_uses_preset_binding_and_reports_live_artifacts() {
         .contains("/models/Qwen/Qwen3-8B-GGUF/resolve/master/model-Q4_K_M.gguf"));
     assert_eq!(
         value["variants"][0]["ram_bytes"],
-        16 * 1024 * 1024 * 1024u64
+        12 * 1024 * 1024 * 1024u64
     );
     assert_eq!(
         value["variants"][0]["vram_bytes"],

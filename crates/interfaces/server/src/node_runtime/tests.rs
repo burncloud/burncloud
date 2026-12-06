@@ -21,6 +21,32 @@ use tokio::{process::Command, time::sleep};
 
 use super::LlamaCppRuntimeAdapter;
 
+static NODE_SLOT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct NodeSlotEnv(Option<std::ffi::OsString>);
+
+impl NodeSlotEnv {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var_os("BURNCLOUD_NODE_MODEL_SLOTS");
+        if let Some(value) = value {
+            std::env::set_var("BURNCLOUD_NODE_MODEL_SLOTS", value);
+        } else {
+            std::env::remove_var("BURNCLOUD_NODE_MODEL_SLOTS");
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for NodeSlotEnv {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            std::env::set_var("BURNCLOUD_NODE_MODEL_SLOTS", previous);
+        } else {
+            std::env::remove_var("BURNCLOUD_NODE_MODEL_SLOTS");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "需要真实 Gitee Release 网络和独立运行时缓存目录"]
 async fn live_gitee_runtime_preparer_downloads_extracts_probes_and_commits_cache() {
@@ -111,6 +137,7 @@ async fn llama_runtime_adapter_plans_verified_local_artifact() {
     };
     let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
 
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
     let plan = adapter.plan(&runtime, &artifact).await.unwrap();
     let port = plan.process.args[5].parse::<u16>().unwrap();
 
@@ -143,6 +170,74 @@ fn node_slot_configuration_accepts_only_positive_decimal_values() {
     }
     assert_eq!(super::parse_node_slots("1").unwrap(), 1);
     assert_eq!(super::parse_node_slots("4294967295").unwrap(), u32::MAX);
+    assert_eq!(super::DEFAULT_NODE_MODEL_SLOTS, 3);
+}
+
+#[tokio::test]
+async fn llama_runtime_artifact_plan_uses_three_parallel_slots_by_default() {
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(None);
+    let model_file = tempfile::NamedTempFile::new().unwrap();
+    let model_path = model_file.path().canonicalize().unwrap();
+    let artifact =
+        PreparedArtifact::new(&model_path, ArtifactVerificationStatus::Verified).unwrap();
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
+
+    let plan = adapter.plan(&runtime, &artifact).await.unwrap();
+
+    assert_eq!(plan.process.args[8], "--parallel");
+    assert_eq!(plan.process.args[9], "3");
+}
+
+#[tokio::test]
+async fn llama_runtime_model_url_plan_uses_three_parallel_slots_by_default() {
+    use burncloud_node_runtime::ModelUrlRuntimeAdapter;
+
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(None);
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("remote-model".to_string());
+    let plan = adapter
+        .plan_model_url(&runtime, "https://example.invalid/model.gguf")
+        .await
+        .unwrap();
+    let parallel_index = plan
+        .process
+        .args
+        .iter()
+        .position(|argument| argument == "--parallel")
+        .unwrap();
+
+    assert_eq!(plan.process.args[parallel_index + 1], "3");
+}
+
+#[tokio::test]
+async fn llama_runtime_model_url_plan_honors_slot_override() {
+    use burncloud_node_runtime::ModelUrlRuntimeAdapter;
+
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(Some("2"));
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("remote-model".to_string());
+    let plan = adapter
+        .plan_model_url(&runtime, "https://example.invalid/model.gguf")
+        .await
+        .unwrap();
+    let parallel_index = plan
+        .process
+        .args
+        .iter()
+        .position(|argument| argument == "--parallel")
+        .unwrap();
+
+    assert_eq!(plan.process.args[parallel_index + 1], "2");
 }
 
 #[tokio::test]

@@ -20,6 +20,10 @@ mod desktop_chrome;
 #[cfg(feature = "desktop")]
 use dioxus::prelude::*;
 
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy)]
+struct DesktopChatHistory;
+
 #[cfg(feature = "liveview")]
 use std::sync::Arc;
 
@@ -119,6 +123,7 @@ pub fn launch_gui_with_tray() {
 #[cfg(feature = "desktop")]
 #[component]
 fn AppWithDesktop() -> Element {
+    use_context_provider(|| DesktopChatHistory);
     #[cfg(target_os = "windows")]
     desktop_chrome::use_windows_tray(dioxus::desktop::use_window());
 

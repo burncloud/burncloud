@@ -1,5 +1,5 @@
 use super::{ChannelStateTracker, OrderType, SchedulerKind};
-use crate::local_attachment::LocalAttachmentState;
+use crate::local_attachment::{LocalAdmissionRejection, LocalAttachmentState};
 use burncloud_commerce_contracts::pricing::Currency;
 use burncloud_supply_contracts::Channel;
 use rand::Rng;
@@ -38,11 +38,37 @@ struct Candidate {
     enabled: bool,
 }
 
+#[derive(Default)]
+struct SelectionDiagnostics {
+    candidates_considered: usize,
+    missing_from_plan: usize,
+    disabled: usize,
+    channel_unavailable: usize,
+    breaker_unavailable: usize,
+    local_lifecycle_rejected: usize,
+    first_local_rejection: Option<(i32, LocalAdmissionRejection)>,
+    local_attachment_missing: usize,
+    local_identity_mismatch: usize,
+    local_lifecycle_blocked: usize,
+    local_unresolved: usize,
+    local_faulted: usize,
+    local_probe_unhealthy: usize,
+    local_capacity_unavailable: usize,
+    local_heartbeat_stale: usize,
+    local_manager_epoch_mismatch: usize,
+    local_manager_inactive: usize,
+    local_concurrency_limit: usize,
+    nonfinite_health: usize,
+    order_type_rejected: usize,
+    incomparable_price: usize,
+}
+
 pub(crate) struct StrictPlan {
     kind: SchedulerKind,
     model: String,
     candidates: HashMap<i32, Candidate>,
     local: Arc<LocalAttachmentState>,
+    nonpositive_weight_exclusions: usize,
 }
 
 impl StrictPlan {
@@ -54,13 +80,10 @@ impl StrictPlan {
         let rates = inputs.exchange_rate.snapshot_nano_rates();
         let mut quotes = HashMap::new();
         let mut candidates = HashMap::new();
+        let mut nonpositive_weight_exclusions = 0;
         for (channel, weight) in channels {
             if *weight <= 0 {
-                tracing::warn!(
-                    channel_id = channel.id,
-                    weight,
-                    "nonpositive scheduler weight excluded"
-                );
+                nonpositive_weight_exclusions += 1;
                 continue;
             }
             let region = channel.pricing_region.as_deref().filter(|s| !s.is_empty());
@@ -106,6 +129,7 @@ impl StrictPlan {
             model: inputs.model.to_owned(),
             candidates,
             local,
+            nonpositive_weight_exclusions,
         }
     }
 
@@ -113,31 +137,88 @@ impl StrictPlan {
         &self,
         ids: impl Iterator<Item = i32>,
         tracker: &ChannelStateTracker,
+        request_id: Option<&str>,
         available: impl Fn(i32) -> bool,
     ) -> Result<i32, SelectionError> {
+        let mut diagnostics = SelectionDiagnostics::default();
         let mut pool = Vec::new();
         for id in ids {
             let Some(entry) = self.candidates.get(&id) else {
+                diagnostics.missing_from_plan += 1;
                 continue;
             };
-            if !entry.enabled
-                || !tracker.is_available(id, Some(&self.model))
-                || !available(id)
-                || entry
-                    .local_url
-                    .as_deref()
-                    .is_some_and(|url| !self.local.lifecycle_allows(id, &self.model, url))
+            diagnostics.candidates_considered += 1;
+            if !entry.enabled {
+                diagnostics.disabled += 1;
+                continue;
+            }
+            if !tracker.is_available(id, Some(&self.model)) {
+                diagnostics.channel_unavailable += 1;
+                continue;
+            }
+            if !available(id) {
+                diagnostics.breaker_unavailable += 1;
+                continue;
+            }
+            if let Some(rejection) = entry
+                .local_url
+                .as_deref()
+                .and_then(|url| self.local.lifecycle_rejection(id, &self.model, url))
             {
+                diagnostics.local_lifecycle_rejected += 1;
+                diagnostics
+                    .first_local_rejection
+                    .get_or_insert((id, rejection));
+                match rejection {
+                    LocalAdmissionRejection::AttachmentMissing => {
+                        diagnostics.local_attachment_missing += 1;
+                    }
+                    LocalAdmissionRejection::IdentityMismatch => {
+                        diagnostics.local_identity_mismatch += 1;
+                    }
+                    LocalAdmissionRejection::LifecycleBlocked => {
+                        diagnostics.local_lifecycle_blocked += 1;
+                    }
+                    LocalAdmissionRejection::Unresolved => diagnostics.local_unresolved += 1,
+                    LocalAdmissionRejection::Faulted => diagnostics.local_faulted += 1,
+                    LocalAdmissionRejection::ProbeUnhealthy => {
+                        diagnostics.local_probe_unhealthy += 1;
+                    }
+                    LocalAdmissionRejection::CapacityUnavailable => {
+                        diagnostics.local_capacity_unavailable += 1;
+                    }
+                    LocalAdmissionRejection::HeartbeatStale => {
+                        diagnostics.local_heartbeat_stale += 1;
+                    }
+                    LocalAdmissionRejection::ManagerEpochMismatch => {
+                        diagnostics.local_manager_epoch_mismatch += 1;
+                    }
+                    LocalAdmissionRejection::ManagerInactive => {
+                        diagnostics.local_manager_inactive += 1;
+                    }
+                    LocalAdmissionRejection::ConcurrencyLimit => {
+                        diagnostics.local_concurrency_limit += 1;
+                    }
+                }
                 continue;
             }
             let health = tracker.get_health_score(id, Some(&self.model));
             if matches!(self.kind, SchedulerKind::StabilityFirst) && !health.is_finite() {
-                tracing::warn!(channel_id = id, "nonfinite health score excluded");
+                diagnostics.nonfinite_health += 1;
                 continue;
             }
             pool.push((id, entry, health));
         }
-        if !pool.is_empty() && pool.iter().all(|(_, entry, _)| !entry.order_allowed) {
+        if pool.is_empty() {
+            self.log_rejection(SelectionError::Unavailable, &diagnostics, request_id);
+            return Err(SelectionError::Unavailable);
+        }
+        diagnostics.order_type_rejected = pool
+            .iter()
+            .filter(|(_, entry, _)| !entry.order_allowed)
+            .count();
+        if diagnostics.order_type_rejected == pool.len() {
+            self.log_rejection(SelectionError::OrderType, &diagnostics, request_id);
             return Err(SelectionError::OrderType);
         }
         pool.retain(|(_, entry, _)| entry.order_allowed);
@@ -156,11 +237,12 @@ impl StrictPlan {
                 pool.retain(|(_, _, score)| *score == best);
             }
             SchedulerKind::PriceFirst => {
-                let best = pool
-                    .iter()
-                    .filter_map(|(_, entry, _)| entry.price)
-                    .min()
-                    .ok_or(SelectionError::NoComparablePrice)?;
+                let best = pool.iter().filter_map(|(_, entry, _)| entry.price).min();
+                let Some(best) = best else {
+                    diagnostics.incomparable_price = pool.len();
+                    self.log_rejection(SelectionError::NoComparablePrice, &diagnostics, request_id);
+                    return Err(SelectionError::NoComparablePrice);
+                };
                 pool.retain(|(_, entry, _)| entry.price == Some(best));
             }
             _ => {}
@@ -170,6 +252,45 @@ impl StrictPlan {
             .map(|(id, entry, _)| (*id, entry.weight))
             .collect();
         Ok(weighted_pick(&weighted, &mut rand::thread_rng()))
+    }
+
+    // 只在调度失败时输出汇总，避免成功热路径产生日志或敏感请求数据。
+    fn log_rejection(
+        &self,
+        error: SelectionError,
+        diagnostics: &SelectionDiagnostics,
+        request_id: Option<&str>,
+    ) {
+        tracing::warn!(
+            request_id = ?request_id,
+            first_local_rejection = ?diagnostics.first_local_rejection,
+            model = %self.model,
+            scheduler = ?self.kind,
+            error_code = error.code(),
+            rejected_by = error.rejected_by(),
+            candidates_considered = diagnostics.candidates_considered,
+            missing_from_plan = diagnostics.missing_from_plan,
+            excluded_nonpositive_weight = self.nonpositive_weight_exclusions,
+            disabled = diagnostics.disabled,
+            channel_unavailable = diagnostics.channel_unavailable,
+            breaker_unavailable = diagnostics.breaker_unavailable,
+            local_lifecycle_rejected = diagnostics.local_lifecycle_rejected,
+            local_attachment_missing = diagnostics.local_attachment_missing,
+            local_identity_mismatch = diagnostics.local_identity_mismatch,
+            local_lifecycle_blocked = diagnostics.local_lifecycle_blocked,
+            local_unresolved = diagnostics.local_unresolved,
+            local_faulted = diagnostics.local_faulted,
+            local_probe_unhealthy = diagnostics.local_probe_unhealthy,
+            local_capacity_unavailable = diagnostics.local_capacity_unavailable,
+            local_heartbeat_stale = diagnostics.local_heartbeat_stale,
+            local_manager_epoch_mismatch = diagnostics.local_manager_epoch_mismatch,
+            local_manager_inactive = diagnostics.local_manager_inactive,
+            local_concurrency_limit = diagnostics.local_concurrency_limit,
+            nonfinite_health = diagnostics.nonfinite_health,
+            order_type_rejected = diagnostics.order_type_rejected,
+            incomparable_price = diagnostics.incomparable_price,
+            "strict scheduler rejected request"
+        );
     }
 }
 

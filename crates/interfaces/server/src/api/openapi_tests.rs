@@ -197,3 +197,17 @@ fn model_download_route_is_public_with_stable_schemas_and_errors() {
         );
     }
 }
+
+#[test]
+fn deployment_task_schema_exposes_the_exact_artifact_checksum() {
+    let value = serde_json::to_value(generate_openapi_spec()).expect("OpenAPI 应可序列化");
+    let schema = &value["components"]["schemas"]["AutoDeploymentData"];
+
+    assert!(schema["required"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == "checksum")));
+    assert_eq!(
+        schema["properties"]["checksum"]["pattern"],
+        "^sha256:[0-9a-f]{64}$"
+    );
+}
