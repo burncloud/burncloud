@@ -149,7 +149,6 @@ aes-gcm = "0.10"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
 # Testing
-tokio-test = "0.4"
 mockito = "1.7"
 
 # System
