@@ -3,8 +3,8 @@
 use super::{
     backend::{ChatBackend, HttpBackend},
     model::{
-        gib, resource_label, ChatMessage, ChatModel, ErrorKind, HardwareEvent, MessageRole,
-        Preparation, PreparationStage,
+        format_bytes, gib, resource_label, ChatMessage, ChatModel, ErrorKind, HardwareEvent,
+        MessageRole, Preparation, PreparationStage,
     },
     selector::CatalogPicker,
     state::{ChatAction, ChatState, GenerationPlan, ReasoningEffort},
@@ -476,6 +476,8 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
     } else {
         preparation.progress_ratio()
     };
+    let completed_size = format_bytes(preparation.completed_bytes);
+    let total_size = preparation.total_bytes.map(format_bytes);
     let variants: Vec<_> = preparation
         .model
         .variants
@@ -535,8 +537,16 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
                     div { class: "chat-preparation-progress",
                         if let Some(percent) = progress {
                             progress { max: 100, value: percent, aria_label: format!("进度：{}", stage.label()) }
-                            span { if stage == PreparationStage::Downloading { "{percent:.1}% · {preparation.completed_bytes} B" } else { "{percent:.0}%" } }
-                        } else { progress { aria_label: "下载进行中" } span { "已接收 {preparation.completed_bytes} B" } }
+                            span {
+                                if stage == PreparationStage::Downloading {
+                                    if let Some(total) = total_size.as_deref() {
+                                        "{percent:.1}% · {completed_size} / {total}"
+                                    } else {
+                                        "{percent:.1}% · {completed_size}"
+                                    }
+                                } else { "{percent:.0}%" }
+                            }
+                        } else { progress { aria_label: "下载进行中" } span { "已接收 {completed_size}" } }
                     }
                 }
                 if stage == PreparationStage::SelectingVariant {
