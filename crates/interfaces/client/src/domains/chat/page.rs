@@ -669,7 +669,7 @@ fn ChatMessageView(
     rsx! {
         article { class: message_class,
             if !is_user {
-                div { class: "chat-message-avatar assistant-avatar", Logo { size: 16 } }
+                div { class: "chat-message-avatar assistant-avatar", Logo { size: 28 } }
             }
             div { class: "chat-message-body",
                 if !is_user {
