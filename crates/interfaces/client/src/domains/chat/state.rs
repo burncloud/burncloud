@@ -1,16 +1,93 @@
 //! Chat 首页的会话与结果驱动状态；不生成目录、设备、进度或成功凭据。
 
-use super::catalog::{CatalogSelection, VersionStatus};
 use super::history::{ChatHistory, StoredConversation, StoredMessage, StoredRole};
 use super::model::{
-    valid_digest, ChatConversation, ChatError, ChatMessage, ChatModel, ErrorKind, GenerationEvent,
-    GenerationRequest, Hardware, HardwareEvent, HistoryMessage, InferenceMetrics,
-    InitializationRequest, MessageRole, ModelResolution, ModelVariant, Operation, Preparation,
-    PreparationEvent, PreparationStage, PreparedModel,
+    valid_digest, ChatConversation, ChatError, ChatMessage, ChatModel, ConversationModelIdentity,
+    ErrorKind, GenerationEvent, GenerationRequest, Hardware, HardwareEvent, HistoryMessage,
+    InferenceMetrics, InitializationRequest, MessageRole, ModelResolution, ModelVariant, Operation,
+    Preparation, PreparationEvent, PreparationStage, PreparedModel,
+};
+use super::{
+    catalog::{CatalogRestore, CatalogSelection, DeploymentRestore, VersionStatus},
+    preference::SavedModelPreference,
 };
 
-// 失败轮次仍留在 UI，但只有完整成功的用户/助手配对可以成为后续模型上下文。
-fn completed_generation_history(messages: &[ChatMessage]) -> Vec<HistoryMessage> {
+// 只截获明确询问助手自身模型身份的问题，避免吞掉一般模型讨论。
+fn is_model_identity_question(question: &str, models: &[ChatModel]) -> bool {
+    let normalized = normalize_model_identity_text(question);
+    let normalized = normalized
+        .strip_prefix("请问")
+        .or_else(|| normalized.strip_prefix("想问"))
+        .unwrap_or(&normalized);
+    let direct_questions = [
+        "你是什么模型",
+        "你是啥模型",
+        "你是哪种模型",
+        "你是哪个模型",
+        "你是哪个大模型",
+        "你现在用的是什么模型",
+        "你当前用的是什么模型",
+        "你目前用的是什么模型",
+        "你使用的是什么模型",
+        "你正在使用什么模型",
+        "你叫什么模型",
+        "当前使用的是什么模型",
+        "当前模型是什么",
+        "whatmodelareyou",
+        "whichmodelareyou",
+        "whatmodelareyouusing",
+        "whichmodelareyouusing",
+    ];
+    if direct_questions.iter().any(|phrase| {
+        normalized == *phrase
+            || normalized
+                .strip_prefix(phrase)
+                .is_some_and(|suffix| matches!(suffix, "吗" | "呢" | "啊" | "呀"))
+    }) {
+        return true;
+    }
+
+    let question = normalized
+        .strip_suffix("吗")
+        .or_else(|| normalized.strip_suffix("呢"))
+        .unwrap_or(normalized);
+    let Some(candidate) = ["你是不是", "你当前是", "你现在是", "你是"]
+        .iter()
+        .find_map(|prefix| question.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let candidate = candidate.strip_suffix("模型").unwrap_or(candidate);
+    let candidate = match candidate {
+        "千问" | "通义千问" => "qwen",
+        "深度求索" => "deepseek",
+        value => value,
+    };
+    if candidate.chars().count() < 3 {
+        return false;
+    }
+
+    models.iter().any(|model| {
+        [&model.name, &model.id].into_iter().any(|name| {
+            let name = normalize_model_identity_text(name);
+            name == candidate || name.starts_with(candidate)
+        })
+    })
+}
+
+fn normalize_model_identity_text(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+// 失败轮次仍留在 UI，但上下文只包含当前精确制品身份的完整成功问答。
+fn completed_generation_history(
+    messages: &[ChatMessage],
+    identity: &ConversationModelIdentity,
+) -> Vec<HistoryMessage> {
     let mut history = Vec::new();
     let mut pending_user = None;
 
@@ -29,6 +106,16 @@ fn completed_generation_history(messages: &[ChatMessage]) -> Vec<HistoryMessage>
                     && message.error.is_none()
                     && !message.streaming
                     && !message.content.trim().is_empty()
+                    && user
+                        .model_identity
+                        .as_ref()
+                        .is_some_and(|user_identity| identities_match(user_identity, identity))
+                    && message
+                        .model_identity
+                        .as_ref()
+                        .is_some_and(|assistant_identity| {
+                            identities_match(assistant_identity, identity)
+                        })
                 {
                     history.push(HistoryMessage {
                         role: MessageRole::User,
@@ -44,6 +131,55 @@ fn completed_generation_history(messages: &[ChatMessage]) -> Vec<HistoryMessage>
         }
     }
     history
+}
+
+fn identity_for_prepared(prepared: &PreparedModel) -> ConversationModelIdentity {
+    ConversationModelIdentity {
+        model_id: prepared.model.id.clone(),
+        variant_id: prepared.variant.id.clone(),
+        artifact_source: prepared.variant.artifact_source.clone(),
+        expected_sha256: prepared.variant.expected_sha256.clone(),
+        actual_sha256: prepared.actual_sha256.clone(),
+    }
+}
+
+// 目录模型 ID 已包含来源、模型和修订；此处再核对 Variant 来源与摘要。
+fn identity_matches_model(identity: &ConversationModelIdentity, model: &ChatModel) -> bool {
+    identity.model_id == model.id
+        && model.variants.iter().any(|variant| {
+            variant.id == identity.variant_id
+                && variant.artifact_source == identity.artifact_source
+                && variant
+                    .expected_sha256
+                    .eq_ignore_ascii_case(&identity.expected_sha256)
+        })
+}
+
+fn identities_match(first: &ConversationModelIdentity, second: &ConversationModelIdentity) -> bool {
+    first.model_id == second.model_id
+        && first.variant_id == second.variant_id
+        && first.artifact_source == second.artifact_source
+        && first
+            .expected_sha256
+            .eq_ignore_ascii_case(&second.expected_sha256)
+        && first
+            .actual_sha256
+            .eq_ignore_ascii_case(&second.actual_sha256)
+}
+
+fn identity_matches_prepared(
+    identity: &ConversationModelIdentity,
+    prepared: &PreparedModel,
+) -> bool {
+    identity.model_id == prepared.model.id
+        && identity.variant_id == prepared.variant.id
+        && identity.artifact_source == prepared.variant.artifact_source
+        && identity
+            .expected_sha256
+            .eq_ignore_ascii_case(&prepared.variant.expected_sha256)
+        && identity
+            .actual_sha256
+            .eq_ignore_ascii_case(&prepared.actual_sha256)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,11 +272,15 @@ pub(super) struct ChatState {
     generation_id: u64,
     preparation_id: u64,
     next_conversation_number: u64,
+    history_revision: u64,
     models: Vec<ChatModel>,
     selection_id: u64,
     status_loading: bool,
     status_error: Option<ChatError>,
     ready_models: Vec<PreparedModel>,
+    preference_loading: bool,
+    saved_preference: Option<SavedModelPreference>,
+    manual_preparation_allowed: bool,
 }
 
 impl Default for ChatState {
@@ -150,6 +290,7 @@ impl Default for ChatState {
                 id: "conversation-1".into(),
                 title: "新建会话".into(),
                 model_id: None,
+                model_identity: None,
                 messages: Vec::new(),
             }],
             active_conversation_id: Some("conversation-1".into()),
@@ -166,11 +307,40 @@ impl Default for ChatState {
             generation_id: 0,
             preparation_id: 0,
             next_conversation_number: 2,
+            history_revision: 0,
             models: Vec::new(),
             selection_id: 0,
             status_loading: false,
             status_error: None,
             ready_models: Vec::new(),
+            preference_loading: true,
+            saved_preference: None,
+            manual_preparation_allowed: false,
+        }
+    }
+}
+
+fn chat_model_from_selection(selection: &CatalogSelection) -> ChatModel {
+    ChatModel {
+        id: selection.id(),
+        name: selection.name.clone(),
+        description: format!("{} · {}", selection.version.model, selection.version.source),
+        updated_at: None,
+        variants: selection.version.variants.clone(),
+        catalog_selection: Some(selection.clone()),
+    }
+}
+
+impl ChatState {
+    fn upsert_model(&mut self, model: ChatModel) {
+        if let Some(existing) = self
+            .models
+            .iter_mut()
+            .find(|existing| existing.id == model.id)
+        {
+            *existing = model;
+        } else {
+            self.models.push(model);
         }
     }
 }
@@ -183,14 +353,20 @@ fn valid_download_task_id(value: &str) -> bool {
 }
 impl ChatState {
     pub(super) fn from_history(history: ChatHistory) -> Self {
+        let ChatHistory {
+            active_conversation_id,
+            revision,
+            next_conversation_number,
+            conversations: stored_conversations,
+        } = history;
         let mut state = Self::default();
-        let conversations: Vec<_> = history
-            .conversations
+        let conversations: Vec<_> = stored_conversations
             .into_iter()
             .map(|conversation| ChatConversation {
                 id: conversation.id,
                 title: conversation.title,
                 model_id: conversation.model_id,
+                model_identity: conversation.model_identity,
                 messages: conversation
                     .messages
                     .into_iter()
@@ -206,7 +382,7 @@ impl ChatState {
                             thinking_open: false,
                             streaming: false,
                             copied: false,
-                            metrics: None,
+                            metrics: message.metrics,
                             error: (role == MessageRole::Assistant && !message.completed).then(
                                 || ChatError {
                                     kind: ErrorKind::Cancelled,
@@ -215,6 +391,7 @@ impl ChatState {
                                 },
                             ),
                             preparation: None,
+                            model_identity: message.model_identity,
                         }
                     })
                     .collect(),
@@ -224,8 +401,7 @@ impl ChatState {
             return state;
         }
 
-        let active_conversation_id = history
-            .active_conversation_id
+        let active_conversation_id = active_conversation_id
             .filter(|id| {
                 conversations
                     .iter()
@@ -236,7 +412,7 @@ impl ChatState {
                     .last()
                     .map(|conversation| conversation.id.clone())
             });
-        state.next_conversation_number = conversations
+        let minimum_next_number = conversations
             .iter()
             .filter_map(|conversation| {
                 conversation
@@ -248,6 +424,8 @@ impl ChatState {
             .max()
             .unwrap_or(1)
             .saturating_add(1);
+        state.next_conversation_number = next_conversation_number.max(minimum_next_number);
+        state.history_revision = revision;
         state.selected_model_id = active_conversation_id.as_ref().and_then(|active_id| {
             conversations
                 .iter()
@@ -262,6 +440,8 @@ impl ChatState {
     pub(super) fn history_snapshot(&self) -> ChatHistory {
         ChatHistory {
             active_conversation_id: self.active_conversation_id.clone(),
+            revision: self.history_revision,
+            next_conversation_number: self.next_conversation_number,
             conversations: self
                 .conversations
                 .iter()
@@ -269,6 +449,7 @@ impl ChatState {
                     id: conversation.id.clone(),
                     title: conversation.title.clone(),
                     model_id: conversation.model_id.clone(),
+                    model_identity: conversation.model_identity.clone(),
                     messages: conversation
                         .messages
                         .iter()
@@ -287,6 +468,8 @@ impl ChatState {
                                 role,
                                 content: message.content.clone(),
                                 thinking: message.thinking.clone(),
+                                metrics: message.metrics.clone(),
+                                model_identity: message.model_identity.clone(),
                                 completed: message.role == MessageRole::User
                                     || (!message.streaming && message.error.is_none()),
                             })
@@ -303,6 +486,10 @@ impl ChatState {
             .flat_map(|conversation| &conversation.messages)
             .filter(|message| message.role == MessageRole::User)
             .count()
+    }
+
+    fn mark_history_changed(&mut self) {
+        self.history_revision = self.history_revision.wrapping_add(1);
     }
 
     pub(super) fn conversations(&self) -> &[ChatConversation] {
@@ -386,6 +573,258 @@ impl ChatState {
     pub(super) fn status_loading(&self) -> bool {
         self.status_loading
     }
+    pub(super) fn preference_loading(&self) -> bool {
+        self.preference_loading
+    }
+    pub(super) fn saved_preference(&self) -> Option<&SavedModelPreference> {
+        self.saved_preference.as_ref()
+    }
+    pub(super) fn finish_preference_load(&mut self) {
+        self.preference_loading = false;
+    }
+    pub(super) fn manual_preparation_allowed(&self) -> bool {
+        self.manual_preparation_allowed
+    }
+    pub(super) fn begin_saved_retry(&mut self) -> Option<(u64, SavedModelPreference)> {
+        let preference = self.saved_preference.clone()?;
+        self.selection_id = self.selection_id.wrapping_add(1);
+        self.status_loading = true;
+        self.status_error = None;
+        Some((self.selection_id, preference))
+    }
+    pub(super) fn start_saved_preparation_manually(&mut self) -> Option<u64> {
+        if !self.manual_preparation_allowed || self.is_busy() {
+            return None;
+        }
+        self.status_error = None;
+        self.manual_preparation_allowed = false;
+        if let Some(preference) = self.saved_preference.as_mut() {
+            preference.user_cancelled = false;
+            preference.restore_attempted = false;
+        }
+        let run_id = self.preparation()?.run_id;
+        self.start_preparation(run_id)
+    }
+
+    /// 先展示本機保存的模型，再以新鮮目錄和任務快照恢復其狀態。
+    pub(super) fn begin_saved_restore(&mut self, preference: SavedModelPreference) -> Option<u64> {
+        self.preference_loading = false;
+        if !preference.is_valid() || self.is_busy() {
+            return None;
+        }
+        let selection = preference.selection(Vec::new());
+        let model = chat_model_from_selection(&selection);
+        self.upsert_model(model.clone());
+        self.saved_preference = Some(preference);
+        self.manual_preparation_allowed = false;
+        if !self.set_model(model.id()) {
+            self.saved_preference = None;
+            return None;
+        }
+        self.selection_id = self.selection_id.wrapping_add(1);
+        self.status_loading = true;
+        self.status_error = None;
+        Some(self.selection_id)
+    }
+
+    /// 只在状态和完整制品身份重新核对后登记运行凭据或启动一次恢复。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "恢复终态必须原子地协调选择、凭据、重试次数和可操作提示"
+    )]
+    pub(super) fn finish_saved_restore(
+        &mut self,
+        id: u64,
+        result: Result<CatalogRestore, ChatError>,
+    ) -> Option<u64> {
+        if id != self.selection_id || !self.status_loading {
+            return None;
+        }
+        self.status_loading = false;
+        self.manual_preparation_allowed = false;
+        let restored = match result {
+            Ok(restored) => restored,
+            Err(error) => {
+                self.status_error = Some(error);
+                return None;
+            }
+        };
+        let saved = self.saved_preference.as_ref()?;
+        if restored.selection.version.model != saved.model
+            || restored.selection.version.source != saved.source
+            || restored.selection.version.revision != saved.revision
+        {
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "重新查询的目录身份与本机保存的模型不一致".into(),
+            });
+            return None;
+        }
+        let model = chat_model_from_selection(&restored.selection);
+        self.upsert_model(model.clone());
+        if !self.set_model(model.id()) {
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "恢复模型选择时状态已变化".into(),
+            });
+            return None;
+        }
+        let saved = self.saved_preference.as_mut()?;
+        match restored.deployment {
+            DeploymentRestore::Ready {
+                route_model_id,
+                actual_sha256,
+                local_path,
+            } => {
+                let Some(variant) = model
+                    .variants
+                    .iter()
+                    .find(|variant| {
+                        saved.matches_variant(variant)
+                            && actual_sha256.eq_ignore_ascii_case(&variant.expected_sha256)
+                    })
+                    .cloned()
+                else {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "服务端就绪状态与本机保存的工件不一致".into(),
+                    });
+                    return None;
+                };
+                let prepared = PreparedModel {
+                    model: model.clone(),
+                    variant: variant.clone(),
+                    actual_sha256: actual_sha256.clone(),
+                    local_path: local_path.clone(),
+                    route_model_id: Some(route_model_id),
+                };
+                if !prepared.is_valid() {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "重新核对的模型运行凭据无效".into(),
+                    });
+                    return None;
+                }
+                if let Some(preparation) = self.preparation_mut() {
+                    preparation.variant_id = Some(variant.id.clone());
+                    preparation.actual_digest = Some(actual_sha256);
+                    preparation.local_path = Some(local_path);
+                    preparation.route_status = Some("routable".into());
+                    preparation.stage = PreparationStage::Ready;
+                    preparation.error = None;
+                    preparation.collapsed = false;
+                }
+                self.record_ready(prepared);
+                self.status_error = None;
+                None
+            }
+            DeploymentRestore::RetryRequired
+                if !saved.restore_attempted
+                    && !saved.user_cancelled
+                    && saved.deployment_task_id.is_some()
+                    && saved.variant_id.is_some()
+                    && saved.checksum.is_some() =>
+            {
+                saved.restore_attempted = true;
+                self.status_error = None;
+                self.preparation()
+                    .map(|preparation| preparation.run_id)
+                    .and_then(|run_id| self.start_preparation(run_id))
+            }
+            DeploymentRestore::RetryRequired => {
+                self.manual_preparation_allowed = true;
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::ExecutionFailed,
+                    operation: Operation::Status,
+                    reason: "自动恢复次数已用完；请手动确认后重新准备模型。".into(),
+                });
+                None
+            }
+            DeploymentRestore::NotTracked => {
+                self.manual_preparation_allowed = true;
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Status,
+                    reason:
+                        "模型选择已恢复，但没有可复用的部署任务；不会自动部署，请手动准备模型。"
+                            .into(),
+                });
+                None
+            }
+            DeploymentRestore::Cancelled => {
+                saved.user_cancelled = true;
+                self.manual_preparation_allowed = true;
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::Cancelled,
+                    operation: Operation::Status,
+                    reason: "上次部署已取消；已保留模型选择，不会自动重新部署。发送消息或手动准备可再次开始。".into(),
+                });
+                None
+            }
+            DeploymentRestore::Hold(reason) => {
+                self.manual_preparation_allowed = false;
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Status,
+                    reason,
+                });
+                None
+            }
+        }
+    }
+
+    /// 本机写入“一次性恢复”保护失败时，停止自动任务并开放明确的用户操作。
+    pub(super) fn block_saved_auto_restore(&mut self, run_id: u64) {
+        let Some(preparation) = self.preparation_mut() else {
+            return;
+        };
+        if preparation.run_id != run_id || preparation.stage != PreparationStage::Detecting {
+            return;
+        }
+        preparation.stage = PreparationStage::AwaitingStart;
+        self.manual_preparation_allowed = true;
+        self.status_error = Some(ChatError {
+            kind: ErrorKind::NotConnected,
+            operation: Operation::Status,
+            reason: "无法安全保存自动恢复标记，已停止自动部署；请手动确认后重试。".into(),
+        });
+    }
+
+    /// 新任务 ID 只绑定当前选择和同一部署运行。
+    pub(super) fn set_saved_deployment_task(&mut self, run_id: u64, task_id: String) -> bool {
+        let active = self.preparation().is_some_and(|preparation| {
+            preparation.run_id == run_id && preparation.stage == PreparationStage::Deploying
+        });
+        if !active || task_id.trim().is_empty() {
+            return false;
+        }
+        let Some(preference) = self.saved_preference.as_mut() else {
+            return false;
+        };
+        preference.deployment_task_id = Some(task_id);
+        preference.user_cancelled = false;
+        true
+    }
+
+    /// 将当前部署取消标记写入本机偏好，阻止下次启动自动重部署。
+    pub(super) fn mark_saved_deployment_cancelled(
+        &mut self,
+        run_id: u64,
+    ) -> Option<SavedModelPreference> {
+        let active = self.preparation().is_some_and(|preparation| {
+            preparation.run_id == run_id && preparation.stage.is_running()
+        });
+        if !active {
+            return None;
+        }
+        let preference = self.saved_preference.as_mut()?;
+        preference.user_cancelled = true;
+        Some(preference.clone())
+    }
     pub(super) fn status_error(&self) -> Option<&ChatError> {
         self.status_error.as_ref()
     }
@@ -462,7 +901,16 @@ impl ChatState {
         else {
             return false;
         };
-        if self.selected_model_id() == Some(model.id()) {
+        let model_changed = self.selected_model_id() != Some(model.id());
+        let artifact_changed = self
+            .active_conversation()
+            .and_then(|conversation| conversation.model_identity.as_ref())
+            .is_some_and(|identity| !identity_matches_model(identity, &model));
+        let conversation_changed = self.active_conversation().is_some_and(|conversation| {
+            conversation.model_id.as_deref() != Some(model.id())
+                || ((model_changed || artifact_changed) && conversation.model_identity.is_some())
+        });
+        if !model_changed && !artifact_changed {
             if let Some(current) = self
                 .preparation_mut()
                 .filter(|current| current.model == model)
@@ -484,6 +932,9 @@ impl ChatState {
         self.selected_model_id = Some(model.id().to_string());
         if let Some(conversation) = self.active_conversation_mut() {
             conversation.model_id = Some(model.id().to_string());
+            if model_changed || artifact_changed {
+                conversation.model_identity = None;
+            }
         }
         if !self.is_model_ready(model.id()) {
             self.preparation_id = self.preparation_id.wrapping_add(1);
@@ -515,8 +966,12 @@ impl ChatState {
                     metrics: None,
                     error: None,
                     preparation: Some(preparation),
+                    model_identity: None,
                 });
             }
+        }
+        if conversation_changed {
+            self.mark_history_changed();
         }
         self.close_menus();
         true
@@ -549,20 +1004,14 @@ impl ChatState {
         {
             return None;
         }
-        let id = selection.id();
-        let model = ChatModel {
-            id: id.clone(),
-            name: selection.name.clone(),
-            description: format!("{} · {}", selection.version.model, selection.version.source),
-            updated_at: None,
-            variants,
-            catalog_selection: Some(selection),
-        };
-        if let Some(existing) = self.models.iter_mut().find(|model| model.id == id) {
-            *existing = model;
-        } else {
-            self.models.push(model);
-        }
+        let preference = SavedModelPreference::from_selection(&selection);
+        let mut selection = selection;
+        selection.version.variants = variants;
+        let model = chat_model_from_selection(&selection);
+        let id = model.id.clone();
+        self.upsert_model(model);
+        self.saved_preference = Some(preference);
+        self.manual_preparation_allowed = false;
         self.selection_id = self.selection_id.wrapping_add(1);
         self.status_error = None;
         if !self.set_model(&id) {
@@ -590,15 +1039,7 @@ impl ChatState {
         if self.is_preparation_busy() || self.status_loading {
             return;
         }
-        let id = format!("conversation-{}", self.next_conversation_number);
-        self.next_conversation_number = self.next_conversation_number.wrapping_add(1);
-        self.conversations.push(ChatConversation {
-            id: id.clone(),
-            title: "新建会话".into(),
-            model_id: self.selected_model_id.clone(),
-            messages: Vec::new(),
-        });
-        self.active_conversation_id = Some(id);
+        self.create_conversation(self.selected_model_id.clone());
         self.draft.clear();
         self.generation_status = None;
         self.generation_notice = None;
@@ -622,12 +1063,16 @@ impl ChatState {
         else {
             return false;
         };
+        let changed = self.active_conversation_id.as_deref() != Some(id);
         self.selected_model_id = conversation.model_id.clone();
         self.active_conversation_id = Some(id.to_string());
         self.draft.clear();
         self.generation_status = None;
         self.generation_notice = None;
         self.close_menus();
+        if changed {
+            self.mark_history_changed();
+        }
         true
     }
 
@@ -658,6 +1103,7 @@ impl ChatState {
                 self.new_conversation();
             }
         }
+        self.mark_history_changed();
         true
     }
 
@@ -715,6 +1161,9 @@ impl ChatState {
             return None;
         };
         if self.is_model_ready(model.id()) {
+            if self.answer_model_identity_question() {
+                return None;
+            }
             return self.begin_generation().map(ChatAction::Generate);
         }
         let run_id = self.preparation()?.run_id;
@@ -722,6 +1171,88 @@ impl ChatState {
         self.pending_draft = Some(std::mem::take(&mut self.draft));
         self.draft_revision = self.draft_revision.wrapping_add(1);
         Some(ChatAction::Prepare(run_id))
+    }
+
+    fn finish_pending_draft(&mut self, draft: String) -> Option<GenerationPlan> {
+        self.draft = draft;
+        if self.answer_model_identity_question() {
+            None
+        } else {
+            self.begin_generation()
+        }
+    }
+
+    fn answer_model_identity_question(&mut self) -> bool {
+        let question = self.draft.trim();
+        if !is_model_identity_question(question, &self.models) {
+            return false;
+        }
+        let Some(selected) = self.selected_model() else {
+            return false;
+        };
+        let Some(prepared) = self
+            .ready_models
+            .iter()
+            .find(|ready| {
+                ready.model.id == selected.id && selected.variants.contains(&ready.variant)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+
+        let identity = identity_for_prepared(&prepared);
+        let draft = std::mem::take(&mut self.draft).trim().to_string();
+        let display_name = if prepared.model.name.trim().is_empty() {
+            prepared.model.id.as_str()
+        } else {
+            prepared.model.name.as_str()
+        };
+        let answer = format!("当前应用选择的模型是「{display_name}」。");
+        let Some(conversation) = self.active_conversation_mut() else {
+            self.draft = draft;
+            return false;
+        };
+        conversation.model_id = Some(selected.id);
+        conversation.model_identity = Some(identity.clone());
+        if conversation.title == "新建会话" {
+            conversation.title = draft
+                .lines()
+                .next()
+                .unwrap_or("新建会话")
+                .chars()
+                .take(32)
+                .collect();
+        }
+        conversation.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: draft,
+            thinking: None,
+            thinking_open: false,
+            streaming: false,
+            copied: false,
+            metrics: None,
+            error: None,
+            preparation: None,
+            model_identity: Some(identity.clone()),
+        });
+        conversation.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: answer,
+            thinking: None,
+            thinking_open: false,
+            streaming: false,
+            copied: false,
+            metrics: None,
+            error: None,
+            preparation: None,
+            model_identity: Some(identity),
+        });
+        self.generation_status = None;
+        self.generation_notice = None;
+        self.close_menus();
+        self.mark_history_changed();
+        true
     }
 
     /// 当前选中模型最后一张流程卡片；历史卡片保持可读但不能驱动新任务。
@@ -779,24 +1310,39 @@ impl ChatState {
 
     /// 仅接受当前匹配列表中的版本，不允许跳过解析或重复点击下载。
     pub(super) fn choose_variant(&mut self, run_id: u64, variant_id: &str) -> bool {
-        let Some(preparation) = self.preparation_mut() else {
-            return false;
-        };
-        if preparation.run_id != run_id || preparation.stage != PreparationStage::SelectingVariant {
-            return false;
+        let (selected_variant, catalog_model) =
+            {
+                let Some(preparation) = self.preparation_mut() else {
+                    return false;
+                };
+                if preparation.run_id != run_id
+                    || preparation.stage != PreparationStage::SelectingVariant
+                {
+                    return false;
+                }
+                let Some(variant) = preparation.model.variants.iter().find(|variant| {
+                    variant.id == variant_id && variant.fits(&preparation.hardware)
+                }) else {
+                    return false;
+                };
+                preparation.variant_id = Some(variant.id.clone());
+                preparation.stage = PreparationStage::Downloading;
+                preparation.download_task_id = None;
+                preparation.completed_bytes = 0;
+                (
+                    variant.clone(),
+                    preparation.model.catalog_selection.is_some(),
+                )
+            };
+        if catalog_model {
+            if let Some(preference) = self.saved_preference.as_mut() {
+                preference.variant_id = Some(selected_variant.id.clone());
+                preference.checksum = Some(selected_variant.expected_sha256.clone());
+                preference.deployment_task_id = None;
+                preference.restore_attempted = false;
+                preference.user_cancelled = false;
+            }
         }
-        let Some(variant) = preparation
-            .model
-            .variants
-            .iter()
-            .find(|variant| variant.id == variant_id && variant.fits(&preparation.hardware))
-        else {
-            return false;
-        };
-        preparation.variant_id = Some(variant.id.clone());
-        preparation.stage = PreparationStage::Downloading;
-        preparation.download_task_id = None;
-        preparation.completed_bytes = 0;
         true
     }
 
@@ -929,6 +1475,19 @@ impl ChatState {
         let hardware = resolution.hardware.clone();
         let candidates = resolution.variants;
         let has_candidates = !candidates.is_empty();
+        let preferred_variant = self.preparation().and_then(|preparation| {
+            let selection = preparation.model.catalog_selection.as_ref()?;
+            let saved = self.saved_preference.as_ref()?;
+            (saved.restore_attempted
+                && !saved.user_cancelled
+                && selection.version.model == saved.model
+                && selection.version.source == saved.source
+                && selection.version.revision == saved.revision)
+                .then_some(saved.variant_id.as_ref())
+                .flatten()
+                .zip(saved.checksum.as_ref())
+                .map(|(variant_id, checksum)| (variant_id.clone(), checksum.clone()))
+        });
         let Some(preparation) = self.preparation_mut() else {
             return;
         };
@@ -979,6 +1538,25 @@ impl ChatState {
                 operation: Operation::Resolve,
                 reason,
             });
+            return;
+        }
+        let preferred_variant = preferred_variant.and_then(|(saved_id, saved_sha256)| {
+            preparation
+                .model
+                .variants
+                .iter()
+                .find(|variant| {
+                    variant.id == saved_id
+                        && variant.expected_sha256.eq_ignore_ascii_case(&saved_sha256)
+                        && variant.fits(&preparation.hardware)
+                })
+                .map(|variant| variant.id.clone())
+        });
+        if let Some(variant_id) = preferred_variant {
+            preparation.variant_id = Some(variant_id);
+            preparation.stage = PreparationStage::Downloading;
+            preparation.download_task_id = None;
+            preparation.completed_bytes = 0;
             return;
         }
         preparation.stage = PreparationStage::SelectingVariant;
@@ -1263,8 +1841,7 @@ impl ChatState {
         }
         self.record_ready(prepared);
         if let Some(draft) = self.pending_draft.take() {
-            self.draft = draft;
-            return self.begin_generation();
+            return self.finish_pending_draft(draft);
         }
         None
     }
@@ -1349,8 +1926,7 @@ impl ChatState {
         p.stage = PreparationStage::Ready;
         self.record_ready(ready);
         if let Some(draft) = self.pending_draft.take() {
-            self.draft = draft;
-            return self.begin_generation();
+            return self.finish_pending_draft(draft);
         }
         None
     }
@@ -1436,12 +2012,15 @@ impl ChatState {
                 ready.model.id == selected.id && selected.variants.contains(&ready.variant)
             })
             .cloned()?;
+        let identity = identity_for_prepared(&prepared);
         let reasoning_effort = self.reasoning_effort;
         let conversation_id = self.active_conversation_id.clone()?;
         let draft = std::mem::take(&mut self.draft).trim().to_string();
         self.draft_revision = self.draft_revision.wrapping_add(1);
         let (messages, assistant_message_index) = {
             let conversation = self.active_conversation_mut()?;
+            conversation.model_id = Some(selected.id.clone());
+            conversation.model_identity = Some(identity.clone());
             if conversation.title == "新建会话" {
                 conversation.title = draft
                     .lines()
@@ -1451,7 +2030,7 @@ impl ChatState {
                     .take(32)
                     .collect();
             }
-            let mut messages = completed_generation_history(&conversation.messages);
+            let mut messages = completed_generation_history(&conversation.messages, &identity);
             messages.push(HistoryMessage {
                 role: MessageRole::User,
                 content: draft.clone(),
@@ -1466,6 +2045,7 @@ impl ChatState {
                 metrics: None,
                 error: None,
                 preparation: None,
+                model_identity: Some(identity.clone()),
             });
             let assistant_message_index = conversation.messages.len();
             conversation.messages.push(ChatMessage {
@@ -1478,6 +2058,7 @@ impl ChatState {
                 metrics: None,
                 error: None,
                 preparation: None,
+                model_identity: Some(identity),
             });
             (messages, assistant_message_index)
         };
@@ -1491,6 +2072,7 @@ impl ChatState {
         self.generation_status = None;
         self.generation_notice = None;
         self.close_menus();
+        self.mark_history_changed();
         Some(GenerationPlan {
             conversation_id,
             generation_id,
@@ -1504,7 +2086,7 @@ impl ChatState {
         })
     }
 
-    /// 只允许重试当前会话末尾失败的生成轮次。
+    /// 只允许使用产生该失败轮次的相同模型制品进行重试。
     pub(super) fn can_retry_generation(
         &self,
         conversation_id: &str,
@@ -1521,16 +2103,24 @@ impl ChatState {
         {
             return false;
         }
-        let Some(conversation) = self
+        self.retry_generation_matches_selected_artifact(conversation_id, assistant_index)
+            == Some(true)
+    }
+
+    fn retry_generation_matches_selected_artifact(
+        &self,
+        conversation_id: &str,
+        assistant_index: usize,
+    ) -> Option<bool> {
+        let selected = self.selected_model()?;
+        let prepared = self.ready_models.iter().find(|ready| {
+            ready.model.id == selected.id && selected.variants.contains(&ready.variant)
+        })?;
+        let conversation = self
             .conversations
             .iter()
-            .find(|conversation| conversation.id == conversation_id)
-        else {
-            return false;
-        };
-        let Some(assistant) = conversation.messages.get(assistant_index) else {
-            return false;
-        };
+            .find(|conversation| conversation.id == conversation_id)?;
+        let assistant = conversation.messages.get(assistant_index)?;
         if assistant_index + 1 != conversation.messages.len()
             || assistant.role != MessageRole::Assistant
             || assistant.streaming
@@ -1540,18 +2130,22 @@ impl ChatState {
                 .as_ref()
                 .is_some_and(|error| error.operation == Operation::Generate)
         {
-            return false;
+            return None;
         }
-        let Some(user) = assistant_index
-            .checked_sub(1)
-            .and_then(|index| conversation.messages.get(index))
-        else {
-            return false;
-        };
-        user.role == MessageRole::User
-            && user.error.is_none()
-            && user.preparation.is_none()
-            && !user.content.trim().is_empty()
+        let user = conversation.messages.get(assistant_index.checked_sub(1)?)?;
+        if user.role != MessageRole::User
+            || user.error.is_some()
+            || user.preparation.is_some()
+            || user.content.trim().is_empty()
+        {
+            return None;
+        }
+        let user_identity = user.model_identity.as_ref()?;
+        let assistant_identity = assistant.model_identity.as_ref()?;
+        if !identities_match(user_identity, assistant_identity) {
+            return None;
+        }
+        Some(identity_matches_prepared(user_identity, prepared))
     }
 
     /// 复用失败轮次的问题与助手气泡；普通重试丢弃半截输出，手动续写保留它作为上下文。
@@ -1588,7 +2182,11 @@ impl ChatState {
             let conversation = self.active_conversation_mut()?;
             let user_index = assistant_index.checked_sub(1)?;
             let user_content = conversation.messages.get(user_index)?.content.clone();
-            let mut messages = completed_generation_history(&conversation.messages[..user_index]);
+            let identity = identity_for_prepared(&prepared);
+            conversation.model_id = Some(selected.id.clone());
+            conversation.model_identity = Some(identity.clone());
+            let mut messages =
+                completed_generation_history(&conversation.messages[..user_index], &identity);
             messages.push(HistoryMessage {
                 role: MessageRole::User,
                 content: user_content,
@@ -1624,6 +2222,7 @@ impl ChatState {
         self.generation_status = None;
         self.generation_notice = None;
         self.close_menus();
+        self.mark_history_changed();
         Some(GenerationPlan {
             conversation_id,
             generation_id,
@@ -1694,6 +2293,7 @@ impl ChatState {
             GenerationEvent::Notice(_) => return false,
             GenerationEvent::ReplaceContent(content) => message.content = content,
         }
+        self.mark_history_changed();
         true
     }
 
@@ -1779,6 +2379,7 @@ impl ChatState {
                     self.draft_revision = self.draft_revision.wrapping_add(1);
                     self.finish_generation(plan);
                     self.generation_notice = Some(error.reason.clone());
+                    self.mark_history_changed();
                     return true;
                 }
             }
@@ -1808,6 +2409,7 @@ impl ChatState {
             Err(error) => message.error = Some(error),
         }
         self.finish_generation(plan);
+        self.mark_history_changed();
         true
     }
 
@@ -1856,6 +2458,10 @@ impl ChatState {
         self.active_generations
             .retain(|generation| generation.conversation_id != conversation_id);
         self.generation_status = None;
+        if interrupted.is_empty() {
+            return Vec::new();
+        }
+        self.mark_history_changed();
         interrupted
             .into_iter()
             .map(|generation| generation.generation_id)
@@ -1885,6 +2491,20 @@ impl ChatState {
         true
     }
 
+    fn create_conversation(&mut self, model_id: Option<String>) {
+        let id = format!("conversation-{}", self.next_conversation_number);
+        self.next_conversation_number = self.next_conversation_number.wrapping_add(1);
+        self.conversations.push(ChatConversation {
+            id: id.clone(),
+            title: "新建会话".into(),
+            model_id,
+            model_identity: None,
+            messages: Vec::new(),
+        });
+        self.active_conversation_id = Some(id);
+        self.mark_history_changed();
+    }
+
     fn active_conversation_mut(&mut self) -> Option<&mut ChatConversation> {
         let id = self.active_conversation_id.as_deref()?;
         self.conversations
@@ -1896,3 +2516,7 @@ impl ChatState {
 #[cfg(test)]
 #[path = "state_test_support.rs"]
 mod test_support;
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore_tests;

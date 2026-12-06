@@ -1,18 +1,34 @@
 use super::*;
 use crate::domains::chat::state::ChatState;
 
+fn sample_identity() -> super::super::model::ConversationModelIdentity {
+    let checksum = format!("sha256:{}", "a".repeat(64));
+    super::super::model::ConversationModelIdentity {
+        model_id: "model-b".into(),
+        variant_id: "q4".into(),
+        artifact_source: "https://models.example/model-b/q4.gguf".into(),
+        expected_sha256: checksum.clone(),
+        actual_sha256: checksum,
+    }
+}
+
 fn sample_history() -> ChatHistory {
     ChatHistory {
         active_conversation_id: Some("conversation-2".into()),
+        revision: 0,
+        next_conversation_number: 3,
         conversations: vec![
             StoredConversation {
                 id: "conversation-1".into(),
                 title: "第一轮问题".into(),
                 model_id: Some("model-a".into()),
+                model_identity: None,
                 messages: vec![StoredMessage {
                     role: StoredRole::User,
                     content: "你好".into(),
                     thinking: None,
+                    metrics: None,
+                    model_identity: None,
                     completed: true,
                 }],
             },
@@ -20,10 +36,20 @@ fn sample_history() -> ChatHistory {
                 id: "conversation-2".into(),
                 title: "第二轮问题".into(),
                 model_id: Some("model-b".into()),
+                model_identity: Some(sample_identity()),
                 messages: vec![StoredMessage {
                     role: StoredRole::Assistant,
                     content: "你好，有什么可以帮你？".into(),
                     thinking: Some("先确认用户意图".into()),
+                    metrics: Some(super::super::model::InferenceMetrics {
+                        tokens_per_second: 1.5,
+                        ttft_ms: 12,
+                        node: "本地节点".into(),
+                        cost_usd: 0.01,
+                        prompt_tokens: 3,
+                        completion_tokens: 4,
+                    }),
+                    model_identity: Some(sample_identity()),
                     completed: true,
                 }],
             },
@@ -74,6 +100,19 @@ fn restored_state_keeps_messages_and_resets_transient_ui_state() {
     );
     assert_eq!(state.selected_model_id(), Some("model-b"));
     assert_eq!(state.history_user_message_count(), 1);
+    let active = state.active_conversation().expect("恢复活动会话");
+    assert_eq!(active.model_identity.as_ref(), Some(&sample_identity()));
+    assert_eq!(
+        active.messages[0]
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.ttft_ms),
+        Some(12)
+    );
+    assert_eq!(
+        active.messages[0].model_identity.as_ref(),
+        Some(&sample_identity())
+    );
     assert_eq!(state.history_snapshot(), history);
     assert!(!state.is_generating());
 }

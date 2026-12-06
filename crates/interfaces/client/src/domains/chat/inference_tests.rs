@@ -102,6 +102,10 @@ fn decodes_split_content_and_done_frames() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "协议测试需同时验证请求身份、鉴权、流式正文与完成事件"
+)]
 async fn sends_router_request_and_emits_only_real_sse_content() {
     use std::{cell::RefCell, rc::Rc};
     use tokio::{
@@ -146,11 +150,19 @@ async fn sends_router_request_and_emits_only_real_sse_content() {
         let request_body = &request[headers_end..headers_end + content_length];
         let payload: serde_json::Value =
             serde_json::from_slice(request_body).expect("Router 请求体必须是有效 UTF-8 JSON");
+        assert_eq!(payload["model"], "internal-route-alias");
         assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
         assert!(headers
             .to_ascii_lowercase()
             .contains("authorization: bearer sk-test"));
-        assert_eq!(payload["messages"][0]["content"], "你好🙂");
+        assert_eq!(payload["messages"][0]["role"], "system");
+        let identity_instruction = payload["messages"][0]["content"]
+            .as_str()
+            .expect("系统身份指令");
+        assert!(identity_instruction.contains("Route model"));
+        assert!(!identity_instruction.contains("internal-route-alias"));
+        assert_eq!(payload["messages"][1]["role"], "user");
+        assert_eq!(payload["messages"][1]["content"], "你好🙂");
         let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"真实\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"答案\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -183,7 +195,7 @@ async fn sends_router_request_and_emits_only_real_sse_content() {
     };
     let request = GenerationRequest {
         prepared: super::super::model::PreparedModel {
-            route_model_id: Some("route-model".into()),
+            route_model_id: Some("internal-route-alias".into()),
             model,
             variant,
             actual_sha256: "a".repeat(64),
@@ -278,7 +290,11 @@ async fn oversized_history_is_summarized_before_the_user_request_is_sent() {
                 let messages = payload["messages"].as_array().expect("消息列表");
                 let input_tokens = if messages.len() == 5 {
                     5000
-                } else if messages.len() == 1 && messages[0]["content"] == "当前问题" {
+                } else if messages.len() == 1
+                    && messages[0]["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("当前问题"))
+                {
                     100
                 } else if messages.len() == 1 {
                     1500
@@ -354,6 +370,19 @@ async fn oversized_history_is_summarized_before_the_user_request_is_sent() {
 
     assert!(result.is_ok(), "历史压缩后应能生成：{result:?}");
     let captured = result_rx.await.expect("请求记录");
+    assert!(captured
+        .iter()
+        .filter(|(path, _)| path.ends_with("/context-budget"))
+        .all(
+            |(_, payload)| payload["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["content"].as_str().is_some_and(|content| {
+                        content.contains("客户端当前确认的模型名称")
+                            && content.contains("Route model")
+                    })
+                })
+            })
+        ));
     let router_requests = captured
         .iter()
         .filter(|(path, _)| path == "/v1/chat/completions")
@@ -361,18 +390,28 @@ async fn oversized_history_is_summarized_before_the_user_request_is_sent() {
         .collect::<Vec<_>>();
     assert_eq!(router_requests.len(), 2);
     assert_eq!(router_requests[0]["max_tokens"], 1024);
-    assert_eq!(router_requests[0]["messages"][0]["role"], "user");
+    assert_eq!(router_requests[0]["messages"][0]["role"], "system");
     assert!(router_requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Route model"));
+    assert_eq!(router_requests[0]["messages"][1]["role"], "user");
+    assert!(router_requests[0]["messages"][1]["content"]
         .as_str()
         .unwrap()
         .contains("旧问题一"));
     assert_eq!(router_requests[1]["max_tokens"], 4096);
-    assert_eq!(router_requests[1]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(router_requests[1]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(router_requests[1]["messages"][0]["role"], "system");
     assert!(router_requests[1]["messages"][0]["content"]
         .as_str()
         .unwrap()
+        .contains("Route model"));
+    assert!(router_requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
         .contains("内部摘要"));
-    assert_eq!(router_requests[1]["messages"][1]["content"], "当前问题");
+    assert_eq!(router_requests[1]["messages"][2]["content"], "当前问题");
     assert!(events
         .borrow()
         .contains(&GenerationEvent::Content("最终回答".into())));
@@ -403,7 +442,7 @@ async fn failed_history_summary_falls_back_to_recent_complete_turns() {
                     5000
                 } else if messages.len() == 3 {
                     4000
-                } else if first_content == "当前问题" {
+                } else if first_content.contains("当前问题") {
                     100
                 } else if first_content.starts_with("请将以下较早的完整对话轮次") {
                     1500
@@ -480,8 +519,13 @@ async fn failed_history_summary_falls_back_to_recent_complete_turns() {
         .find(|(path, payload)| path == "/v1/chat/completions" && payload["max_tokens"] == 4096)
         .map(|(_, payload)| payload)
         .expect("最终对话请求");
-    assert_eq!(final_request["messages"].as_array().expect("消息").len(), 1);
-    assert_eq!(final_request["messages"][0]["content"], "当前问题");
+    assert_eq!(final_request["messages"].as_array().expect("消息").len(), 2);
+    assert_eq!(final_request["messages"][0]["role"], "system");
+    assert!(final_request["messages"][0]["content"]
+        .as_str()
+        .expect("身份指令")
+        .contains("Route model"));
+    assert_eq!(final_request["messages"][1]["content"], "当前问题");
     assert!(events.borrow().iter().any(|event| matches!(
         event,
         GenerationEvent::Notice(notice) if notice.contains("仅保留当前问题")
@@ -939,7 +983,13 @@ async fn length_finish_reason_continues_and_only_stop_completes_the_round() {
             let payload = captured_request_json(&request);
             assert_eq!(payload["max_tokens"], 4096);
             if attempt == 0 {
-                assert_eq!(payload["messages"].as_array().map(Vec::len), Some(1));
+                let messages = payload["messages"].as_array().expect("首段消息列表");
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0]["role"], "system");
+                assert!(messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Route model"));
                 write_sse_response(
                     &mut stream,
                     "data: {\"choices\":[{\"delta\":{\"content\":\"第一段\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
@@ -947,11 +997,17 @@ async fn length_finish_reason_continues_and_only_stop_completes_the_round() {
                 .await;
             } else {
                 let messages = payload["messages"].as_array().expect("续写消息列表");
-                assert_eq!(messages.len(), 3);
-                assert_eq!(messages[1]["role"], "assistant");
-                assert_eq!(messages[1]["content"], "第一段");
-                assert_eq!(messages[2]["role"], "user");
-                assert!(messages[2]["content"]
+                assert_eq!(messages.len(), 4);
+                assert_eq!(messages[0]["role"], "system");
+                assert!(messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Route model"));
+                assert_eq!(messages[1]["role"], "user");
+                assert_eq!(messages[2]["role"], "assistant");
+                assert_eq!(messages[2]["content"], "第一段");
+                assert_eq!(messages[3]["role"], "user");
+                assert!(messages[3]["content"]
                     .as_str()
                     .is_some_and(|text| text.contains("继续")));
                 write_sse_response(
