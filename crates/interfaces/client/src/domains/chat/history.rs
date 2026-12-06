@@ -1,6 +1,9 @@
 //! Chat 对话记录的本地文件读写。
 
-use super::state::ChatState;
+use super::{
+    model::{ConversationModelIdentity, InferenceMetrics},
+    state::ChatState,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -9,25 +12,35 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct ChatHistory {
     pub(super) active_conversation_id: Option<String>,
+    #[serde(default)]
+    pub(super) revision: u64,
+    #[serde(default)]
+    pub(super) next_conversation_number: u64,
     pub(super) conversations: Vec<StoredConversation>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct StoredConversation {
     pub(super) id: String,
     pub(super) title: String,
     pub(super) model_id: Option<String>,
+    #[serde(default)]
+    pub(super) model_identity: Option<ConversationModelIdentity>,
     pub(super) messages: Vec<StoredMessage>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct StoredMessage {
     pub(super) role: StoredRole,
     pub(super) content: String,
     pub(super) thinking: Option<String>,
+    #[serde(default)]
+    pub(super) metrics: Option<InferenceMetrics>,
+    #[serde(default)]
+    pub(super) model_identity: Option<ConversationModelIdentity>,
     #[serde(default = "completed_by_default")]
     pub(super) completed: bool,
 }

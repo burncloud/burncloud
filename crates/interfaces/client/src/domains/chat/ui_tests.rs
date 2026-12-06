@@ -307,6 +307,30 @@ impl Ui {
     }
 }
 
+#[test]
+fn chat_composer_does_not_render_model_switch_guidance() {
+    let mut state = selected_chat();
+    let run_id = send_pending(&mut state);
+    let generation = complete(&mut state, run_id).expect("千问回答");
+    complete_chat_reply(&mut state, &generation, "我是千问模型。");
+    assert!(state.set_model("deepseek-r1:1.5b"));
+
+    let ui = Ui::mount(
+        VirtualDom::new(super::super::super::ChatHome)
+            .with_root_context(state)
+            .with_root_context(BackendHandle(Rc::new(ControlledBackend::default()))),
+    );
+
+    assert!(!ui
+        .probe
+        .static_text
+        .contains("切换模型后当前会话和历史消息仍保留"));
+    assert!(!ui
+        .probe
+        .text
+        .contains("模型已切换。当前会话的历史消息仍保留"));
+}
+
 #[tokio::test]
 async fn injected_backend_preserves_existing_artifact_flow_and_history() {
     let backend = Rc::new(ControlledBackend::default());
@@ -1134,6 +1158,7 @@ impl ChatBackend for DeploymentBackend {
         &self,
         _: InitializationRequest,
         mut prepared: PreparedModel,
+        _task_created: Callback<String>,
     ) -> BackendFuture<PreparedModel> {
         let deployment = self.deploy_model(prepared.local_path.clone());
         Box::pin(async move {

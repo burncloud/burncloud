@@ -1193,7 +1193,7 @@ fn generate_schemas() -> serde_json::Value {
         },
         "AutoDeploymentData": {
             "type": "object",
-            "required": ["task_id", "status", "model", "source", "revision", "variant_id", "backend", "stage", "cancel_requested", "model_download", "runtime", "deployment", "ready_to_chat", "error", "cleanup_error", "created_at", "updated_at", "finished_at"],
+            "required": ["task_id", "status", "model", "source", "revision", "variant_id", "checksum", "backend", "stage", "cancel_requested", "model_download", "runtime", "deployment", "ready_to_chat", "error", "cleanup_error", "created_at", "updated_at", "finished_at"],
             "properties": {
                 "task_id": {"type": "string", "format": "uuid"},
                 "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]},
@@ -1201,6 +1201,7 @@ fn generate_schemas() -> serde_json::Value {
                 "source": {"type": "string", "enum": ["modelscope", "hf-mirror", "huggingface"]},
                 "revision": {"type": "string"},
                 "variant_id": {"type": "string"},
+                "checksum": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
                 "backend": {"type": "string", "enum": ["auto", "cpu", "cuda"]},
                 "stage": {"type": "string", "enum": ["preflight", "preparing_runtime", "downloading_model", "verifying", "starting", "health_checking", "attaching_route"]},
                 "cancel_requested": {"type": "boolean"},

@@ -1,5 +1,5 @@
 //! 使用真实本地 HTTP 响应验证目录契约，不访问公网。
-use super::super::model::ChatModel;
+use super::super::{model::ChatModel, preference::SavedModelPreference};
 use super::*;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -1102,6 +1102,304 @@ fn download_request(checksum: &str) -> InitializationRequest {
 const DOWNLOAD_DIGEST: &str =
     "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+const RESTORE_TASK_ID: &str = "c9471f6d-649f-464d-8a3d-1ab02be7bcf9";
+const RESTORE_DIGEST: &str =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn restore_variant() -> ModelVariant {
+    ModelVariant {
+        id: "qwen3-8b-q4".into(),
+        quantization: "Q4_K_M".into(),
+        runtime: "llama.cpp".into(),
+        artifact_source: "https://hf-mirror.com/Qwen/Qwen3-8B/resolve/main/qwen3-8b-q4.gguf".into(),
+        expected_sha256: RESTORE_DIGEST.into(),
+        ram_bytes: 2048,
+        vram_bytes: 1,
+        disk_bytes: 1024,
+        file_size_bytes: Some(1024),
+    }
+}
+
+fn restore_preference(task_id: Option<&str>) -> SavedModelPreference {
+    let selection = CatalogSelection {
+        name: "Qwen3-8B".into(),
+        preset: None,
+        version: CatalogVersion {
+            verified_variants: Vec::new(),
+            name: "Qwen3-8B".into(),
+            model: "Qwen/Qwen3-8B".into(),
+            source: "hf-mirror".into(),
+            revision: "main".into(),
+            resource_url: "https://hf-mirror.com/Qwen/Qwen3-8B".into(),
+            variants: vec![restore_variant()],
+        },
+    };
+    let mut preference = SavedModelPreference::from_selection(&selection);
+    preference.variant_id = Some(restore_variant().id);
+    preference.checksum = Some(restore_variant().expected_sha256);
+    preference.deployment_task_id = task_id.map(str::to_string);
+    preference
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "恢复流程测试需要按接口构造部署任务快照"
+)]
+fn restore_task(
+    status: &str,
+    ready_to_chat: bool,
+    actual_sha256: Option<&str>,
+    route_status: Option<&str>,
+    process_ready: bool,
+) -> serde_json::Value {
+    let actual_sha256 = actual_sha256.map(|value| value.strip_prefix("sha256:").unwrap_or(value));
+    json!({
+        "success": true,
+        "data": {
+            "task_id": RESTORE_TASK_ID,
+            "status": status,
+            "model": "Qwen/Qwen3-8B",
+            "source": "hf-mirror",
+            "revision": "main",
+            "variant_id": "qwen3-8b-q4",
+            "checksum": RESTORE_DIGEST,
+            "ready_to_chat": ready_to_chat,
+            "model_download": {"actual_sha256": actual_sha256},
+            "deployment": {
+                "model_id": "restored-qwen",
+                "process_ready": process_ready,
+                "route_status": route_status
+            },
+            "error": null
+        }
+    })
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "恢复协议测试需要构造真实目录状态 JSON"
+)]
+fn downloaded_restore_status() -> serde_json::Value {
+    let mut value = status("hf-mirror", "downloadable");
+    value["artifact_status"] = json!("downloaded");
+    value["downloaded"] = json!(true);
+    value["local_path"] = json!("/node/models/Qwen3-8B.gguf");
+    value["actual_sha256"] = json!(RESTORE_DIGEST);
+    value["variants"][0]["expected_sha256"] = json!(RESTORE_DIGEST);
+    value["variants"][0]["artifact_status"] = json!("downloaded");
+    value["variants"][0]["downloaded"] = json!(true);
+    value["variants"][0]["local_path"] = json!("/node/models/Qwen3-8B.gguf");
+    value["variants"][0]["actual_sha256"] = json!(RESTORE_DIGEST);
+    value
+}
+
+#[tokio::test]
+async fn restored_ready_artifact_reuses_its_task_without_posting_another_deployment() {
+    let service = json_server(vec![
+        downloaded_restore_status(),
+        restore_task(
+            "succeeded",
+            true,
+            Some(RESTORE_DIGEST),
+            Some("routable"),
+            true,
+        ),
+    ])
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("现有部署状态可恢复");
+
+    assert_eq!(
+        restored.deployment,
+        DeploymentRestore::Ready {
+            route_model_id: "restored-qwen".into(),
+            actual_sha256: RESTORE_DIGEST.into(),
+            local_path: "/node/models/Qwen3-8B.gguf".into(),
+        }
+    );
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].starts_with("GET /api/models/status?"));
+    assert!(calls[1].starts_with(&format!(
+        "GET /api/node/models/deployments/{RESTORE_TASK_ID} HTTP/1.1"
+    )));
+    assert!(calls.iter().all(|request| !request.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn restored_in_flight_task_continues_polling_the_same_task_id() {
+    let service = json_server(vec![
+        downloaded_restore_status(),
+        restore_task("running", false, None, None, false),
+        restore_task(
+            "succeeded",
+            true,
+            Some(RESTORE_DIGEST),
+            Some("routable"),
+            true,
+        ),
+    ])
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("原任务继续查询");
+
+    assert!(matches!(
+        restored.deployment,
+        DeploymentRestore::Ready { .. }
+    ));
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].contains(RESTORE_TASK_ID));
+    assert!(calls[2].contains(RESTORE_TASK_ID));
+    assert!(calls.iter().all(|request| !request.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn confirmed_failed_or_missing_task_is_marked_for_one_recovery_attempt() {
+    let failed = json_server(vec![
+        downloaded_restore_status(),
+        restore_task("interrupted", false, None, None, false),
+    ])
+    .await;
+    assert_eq!(
+        failed
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("中断任务快照")
+            .deployment,
+        DeploymentRestore::RetryRequired
+    );
+
+    let lost_process = json_server(vec![
+        downloaded_restore_status(),
+        restore_task("succeeded", false, Some(RESTORE_DIGEST), Some("lost"), true),
+    ])
+    .await;
+    assert_eq!(
+        lost_process
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("明确丢失的进程可恢复")
+            .deployment,
+        DeploymentRestore::RetryRequired
+    );
+
+    let missing = server(
+        vec![
+            (200, serde_json::to_string(&downloaded_restore_status()).expect("目录状态")),
+            (404, r#"{"success":false,"error":{"code":"deployment_task_not_found","message":"任务不存在"}}"#.into()),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(
+        missing
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("缺失任务可安全标记")
+            .deployment,
+        DeploymentRestore::RetryRequired
+    );
+}
+
+#[tokio::test]
+async fn saturation_identity_mismatch_and_status_errors_never_authorize_redeployment() {
+    let saturated = json_server(vec![
+        downloaded_restore_status(),
+        restore_task(
+            "succeeded",
+            false,
+            Some(RESTORE_DIGEST),
+            Some("saturated"),
+            true,
+        ),
+    ])
+    .await;
+    assert!(matches!(
+        saturated
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("饱和是明确保留状态")
+            .deployment,
+        DeploymentRestore::Hold(_)
+    ));
+
+    let failed_saturated = json_server(vec![
+        downloaded_restore_status(),
+        restore_task("failed", false, None, Some("saturated"), true),
+    ])
+    .await;
+    assert!(matches!(
+        failed_saturated
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("失败快照中的饱和路由仍不可重试")
+            .deployment,
+        DeploymentRestore::Hold(_)
+    ));
+
+    let mut mismatched = restore_task("failed", false, None, None, false);
+    mismatched["data"]["variant_id"] = json!("different.gguf");
+    let mismatch = json_server(vec![downloaded_restore_status(), mismatched]).await;
+    assert_eq!(
+        mismatch
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect_err("身份不匹配必须拒绝")
+            .kind,
+        ErrorKind::InvalidResult
+    );
+
+    let unavailable = server(
+        vec![
+            (
+                200,
+                serde_json::to_string(&downloaded_restore_status()).expect("目录状态"),
+            ),
+            (
+                503,
+                r#"{"success":false,"error":{"code":"service_unavailable","message":"稍后重试"}}"#
+                    .into(),
+            ),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(unavailable
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_saved_selection_without_a_task_only_refreshes_the_catalog() {
+    let service = json_server(vec![downloaded_restore_status()]).await;
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(None))
+        .await
+        .expect("无任务 ID 只恢复目录选择");
+    assert_eq!(restored.deployment, DeploymentRestore::NotTracked);
+    assert_eq!(service.requests.lock().expect("恢复请求").len(), 1);
+}
+
 #[tokio::test]
 async fn catalog_deployment_poll_uses_the_registered_task_route() {
     let task_id = "c9471f6d-649f-464d-8a3d-1ab02be7bcf9";
@@ -1111,7 +1409,13 @@ async fn catalog_deployment_poll_uses_the_registered_task_route() {
             "data": {
                 "task_id": task_id,
                 "status": "queued",
+                "model": "Qwen/Qwen3-8B",
+                "source": "modelscope",
+                "revision": "master",
+                "variant_id": "Q4_K_M.gguf",
+                "checksum": DOWNLOAD_DIGEST,
                 "ready_to_chat": false,
+                "model_download": {"actual_sha256": null},
                 "deployment": null
             }
         }),
@@ -1120,21 +1424,29 @@ async fn catalog_deployment_poll_uses_the_registered_task_route() {
             "data": {
                 "task_id": task_id,
                 "status": "succeeded",
+                "model": "Qwen/Qwen3-8B",
+                "source": "modelscope",
+                "revision": "master",
+                "variant_id": "Q4_K_M.gguf",
+                "checksum": DOWNLOAD_DIGEST,
                 "ready_to_chat": true,
-                "deployment": {"model_id": "Qwen2.5-0"}
+                "model_download": {"actual_sha256": DOWNLOAD_DIGEST},
+                "deployment": {"model_id": "Qwen2.5-0", "process_ready": true, "route_status": "routable"}
             }
         }),
     ])
     .await;
 
     let request = download_request(DOWNLOAD_DIGEST);
+    let mut task_ids = Vec::new();
     let model_id = service
         .client
-        .deploy_catalog_model(&request)
+        .deploy_catalog_model(&request, |task_id| task_ids.push(task_id))
         .await
         .expect("部署任务应轮询到可对话状态");
 
     assert_eq!(model_id, "Qwen2.5-0");
+    assert_eq!(task_ids, vec![task_id]);
     let calls = service.requests.lock().expect("请求记录");
     assert_eq!(calls.len(), 2);
     assert!(calls[0].starts_with("POST /api/node/models/deployments HTTP/1.1"));

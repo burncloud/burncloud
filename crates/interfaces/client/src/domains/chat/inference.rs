@@ -10,6 +10,7 @@ use super::{
 };
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -59,6 +60,12 @@ struct RouterRequest {
 struct RouterMessage {
     role: &'static str,
     content: String,
+}
+
+#[derive(Serialize)]
+struct ContextBudgetMessage<'a> {
+    role: &'static str,
+    content: Cow<'a, str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +213,12 @@ async fn generate_with_client_and_policy(
                 "部署结果没有有效的路由模型标识",
             )
         })?;
+    let display_name = if request.prepared.model.name.trim().is_empty() {
+        request.prepared.model.id.as_str()
+    } else {
+        request.prepared.model.name.as_str()
+    };
+    let identity_instruction = model_identity_instruction(display_name)?;
     let mut messages = request
         .messages
         .into_iter()
@@ -231,12 +244,14 @@ async fn generate_with_client_and_policy(
             context_client,
             &mut stream_context,
             model,
+            &identity_instruction,
             messages,
             request.continue_incomplete,
             &mut callback,
         )
         .await?;
     }
+    let messages = prepend_system_message(identity_instruction, messages);
     let mut visible_content = String::new();
     let initial_result = {
         let mut observe = |event| {
@@ -279,6 +294,57 @@ struct StreamRequestContext<'a> {
     timeouts: InferenceTimeouts,
     retry_settings: SchedulerRetrySettings,
     retry_state: &'a mut SchedulerRetryState,
+}
+
+fn model_identity_instruction(model_name: &str) -> Result<RouterMessage, ChatError> {
+    let model_name = serde_json::to_string(model_name).map_err(|_| {
+        failure(
+            ErrorKind::InvalidParameter,
+            "当前模型名称无法编码，未发送推理请求",
+        )
+    })?;
+    Ok(RouterMessage {
+        role: "system",
+        content: format!(
+            "客户端当前确认的模型名称为 JSON 字符串 {model_name}。如果用户询问你自身使用的模型，只能如实回答这个名称；不要把对话历史中提到的其他模型说成当前模型。"
+        ),
+    })
+}
+
+fn prepend_system_message(
+    instruction: RouterMessage,
+    mut messages: Vec<RouterMessage>,
+) -> Vec<RouterMessage> {
+    messages.insert(0, instruction);
+    messages
+}
+
+// 现有预算接口只接受 user/assistant；把系统指令正文附加到最后一条用户消息参与估算，安全余量覆盖角色模板差异。
+async fn context_budget_with_identity(
+    budget_client: &CatalogClient,
+    model: &str,
+    instruction: &RouterMessage,
+    messages: &[RouterMessage],
+) -> Result<super::catalog::ContextBudget, ChatError> {
+    let Some(last_index) = messages.len().checked_sub(1) else {
+        return Err(failure(
+            ErrorKind::ContextBudget,
+            "当前对话为空，无法估算模型上下文",
+        ));
+    };
+    let budget_messages = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| ContextBudgetMessage {
+            role: message.role,
+            content: if index == last_index {
+                Cow::Owned(format!("{}\n\n{}", message.content, instruction.content))
+            } else {
+                Cow::Borrowed(&message.content)
+            },
+        })
+        .collect::<Vec<_>>();
+    budget_client.context_budget(model, &budget_messages).await
 }
 
 fn context_input_limit(n_ctx: usize) -> Result<usize, ChatError> {
@@ -324,6 +390,7 @@ async fn prepare_context_messages<F>(
     budget_client: &CatalogClient,
     stream_context: &mut StreamRequestContext<'_>,
     model: &str,
+    identity_instruction: &RouterMessage,
     messages: Vec<RouterMessage>,
     continue_incomplete: bool,
     callback: &mut F,
@@ -331,7 +398,8 @@ async fn prepare_context_messages<F>(
 where
     F: FnMut(GenerationEvent),
 {
-    let full_budget = budget_client.context_budget(model, &messages).await?;
+    let full_budget =
+        context_budget_with_identity(budget_client, model, identity_instruction, &messages).await?;
     let full_limit = context_input_limit(full_budget.n_ctx)?;
     if full_budget.input_tokens <= full_limit {
         return Ok(messages);
@@ -340,7 +408,8 @@ where
     let tail_start = context_tail_start(&messages, continue_incomplete);
     let history = &messages[..tail_start];
     let current = &messages[tail_start..];
-    let current_budget = budget_client.context_budget(model, current).await?;
+    let current_budget =
+        context_budget_with_identity(budget_client, model, identity_instruction, current).await?;
     if current_budget.input_tokens > context_input_limit(current_budget.n_ctx)? {
         return Err(failure(
             ErrorKind::ContextBudget,
@@ -367,9 +436,13 @@ where
             role: "user",
             content: summary_prompt,
         }];
-        if let Ok(summary_budget) = budget_client
-            .context_budget(model, &summary_prompt_messages)
-            .await
+        if let Ok(summary_budget) = context_budget_with_identity(
+            budget_client,
+            model,
+            identity_instruction,
+            &summary_prompt_messages,
+        )
+        .await
         {
             let summary_limit = context_input_limit(summary_budget.n_ctx)?;
             if summary_budget.input_tokens <= summary_limit {
@@ -383,7 +456,7 @@ where
                 if let Ok(summary) = run_generation_with_limit(
                     stream_context,
                     model,
-                    summary_prompt_messages,
+                    prepend_system_message(identity_instruction.clone(), summary_prompt_messages),
                     &mut summary_callback,
                     SUMMARY_OUTPUT_TOKENS,
                 )
@@ -396,8 +469,13 @@ where
                             content: format!("此前对话摘要（仅作上下文）：\n{summary}"),
                         }];
                         compacted.extend_from_slice(current);
-                        if let Ok(compacted_budget) =
-                            budget_client.context_budget(model, &compacted).await
+                        if let Ok(compacted_budget) = context_budget_with_identity(
+                            budget_client,
+                            model,
+                            identity_instruction,
+                            &compacted,
+                        )
+                        .await
                         {
                             if compacted_budget.input_tokens
                                 <= context_input_limit(compacted_budget.n_ctx)?
@@ -419,7 +497,9 @@ where
     for discarded_pairs in 1..=pair_count {
         let mut recent = history[discarded_pairs * 2..].to_vec();
         recent.extend_from_slice(current);
-        let budget = budget_client.context_budget(model, &recent).await?;
+        let budget =
+            context_budget_with_identity(budget_client, model, identity_instruction, &recent)
+                .await?;
         if budget.input_tokens <= context_input_limit(budget.n_ctx)? {
             let retained_pairs = pair_count - discarded_pairs;
             callback(GenerationEvent::Notice(if retained_pairs == 0 {

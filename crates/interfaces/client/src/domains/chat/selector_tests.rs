@@ -480,6 +480,11 @@ fn catalog_variants_download_verify_then_enter_artifact_ready() {
     let run = chat
         .accept_catalog(selection(), VersionStatus::Downloadable, vec![variant])
         .expect("启动检测");
+    let preference = chat.saved_preference().expect("模型身份立即保存");
+    assert_eq!(preference.model, "Qwen/Qwen3-8B");
+    assert_eq!(preference.source, "modelscope");
+    assert_eq!(preference.revision, "master");
+    assert!(preference.variant_id.is_none());
     chat.finish_hardware(
         run,
         Ok(Hardware {
@@ -497,6 +502,10 @@ fn catalog_variants_download_verify_then_enter_artifact_ready() {
         PreparationStage::SelectingVariant
     );
     assert!(chat.choose_variant(run, "q4"));
+    let preference = chat.saved_preference().expect("精确制品身份已保存");
+    assert_eq!(preference.variant_id.as_deref(), Some("q4"));
+    assert_eq!(preference.checksum.as_deref(), Some(digest.as_str()));
+    assert!(preference.deployment_task_id.is_none());
     let request = chat.initialization_request(run).expect("下载快照");
     chat.preparation_event(
         run,

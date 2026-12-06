@@ -6,6 +6,7 @@ mod history;
 mod inference;
 mod model;
 mod page;
+mod preference;
 mod selector;
 mod state;
 

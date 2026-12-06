@@ -26,6 +26,45 @@ fn submit_response_keeps_reused_at_the_top_level() {
 }
 
 #[test]
+fn deployment_task_response_serializes_the_request_checksum() {
+    let progress = || BranchData {
+        status: "queued".into(),
+        stage: None,
+        detail: None,
+        task_id: None,
+        completed_bytes: 0,
+        total_bytes: None,
+        download_speed: 0,
+        actual_sha256: None,
+        error: None,
+    };
+    let value = serde_json::to_value(DeploymentData {
+        task_id: "c9471f6d-649f-464d-8a3d-1ab02be7bcf9".into(),
+        status: "queued".into(),
+        model: "Qwen/Qwen3-8B".into(),
+        source: "hf-mirror".into(),
+        revision: "main".into(),
+        variant_id: "Q4_K_M.gguf".into(),
+        checksum: format!("sha256:{}", "a".repeat(64)),
+        backend: "auto".into(),
+        stage: "preflight".into(),
+        cancel_requested: false,
+        model_download: progress(),
+        runtime: progress(),
+        deployment: None,
+        ready_to_chat: false,
+        error: None,
+        cleanup_error: None,
+        created_at: "2026-12-03T00:00:00Z".into(),
+        updated_at: "2026-12-03T00:00:00Z".into(),
+        finished_at: None,
+    })
+    .expect("部署任务应可序列化");
+
+    assert_eq!(value["checksum"], format!("sha256:{}", "a".repeat(64)));
+}
+
+#[test]
 fn missing_backend_defaults_to_auto() {
     let request: SubmitRequest = serde_json::from_value(json!({
         "model": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",

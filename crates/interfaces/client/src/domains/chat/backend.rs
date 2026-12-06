@@ -1,7 +1,7 @@
 //! 默认本地替身；目录、设备、路径、摘要、回复与延迟仅在这里生成。
 
 use super::{
-    catalog::{CatalogClient, CatalogSelection},
+    catalog::{CatalogClient, CatalogRestore, CatalogSelection},
     inference::generate_via_router,
     model::{
         valid_digest, ChatError, ChatModel, ErrorKind, GenerationEvent, GenerationRequest, Gpu,
@@ -9,6 +9,7 @@ use super::{
         ModelResolution, ModelVariant, Operation, Platform, PreparationEvent, PreparationStage,
         PreparedModel, GIB,
     },
+    preference::SavedModelPreference,
 };
 use std::{future::Future, pin::Pin};
 
@@ -131,11 +132,26 @@ pub(super) trait ChatBackend {
         &self,
         request: InitializationRequest,
         prepared: PreparedModel,
+        _task_created: Callback<String>,
     ) -> BackendFuture<PreparedModel> {
         let _ = request;
         let model_path = prepared.local_path.clone();
         let deployment = self.deploy_model_with_route(model_path);
         Box::pin(async move { deployment.await.map(|_| prepared) })
+    }
+
+    /// 查询本机目录身份及已保存部署任务的当前状态。
+    fn restore_catalog_model(
+        &self,
+        _preference: SavedModelPreference,
+    ) -> BackendFuture<CatalogRestore> {
+        Box::pin(async {
+            Err(error(
+                ErrorKind::NotConnected,
+                Operation::Status,
+                "当前后端不支持恢复本机目录模型",
+            ))
+        })
     }
 
     fn generate(
@@ -384,6 +400,7 @@ impl ChatBackend for HttpBackend {
         &self,
         request: InitializationRequest,
         prepared: PreparedModel,
+        mut task_created: Callback<String>,
     ) -> BackendFuture<PreparedModel> {
         let hardware_client = self.hardware_client.clone();
         Box::pin(async move {
@@ -392,7 +409,9 @@ impl ChatBackend for HttpBackend {
                 operation: Operation::Initialize(PreparationStage::Deploying),
                 reason: error.reason,
             })?;
-            let route_model_id = client.deploy_catalog_model(&request).await?;
+            let route_model_id = client
+                .deploy_catalog_model(&request, &mut task_created)
+                .await?;
             let inferred_model_id = std::path::Path::new(&prepared.local_path)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -412,6 +431,21 @@ impl ChatBackend for HttpBackend {
             let mut prepared = prepared;
             prepared.route_model_id = Some(route_model_id);
             Ok(prepared)
+        })
+    }
+
+    fn restore_catalog_model(
+        &self,
+        preference: SavedModelPreference,
+    ) -> BackendFuture<CatalogRestore> {
+        let hardware_client = self.hardware_client.clone();
+        Box::pin(async move {
+            let client = hardware_client.map_err(|error| ChatError {
+                kind: error.kind,
+                operation: Operation::Status,
+                reason: error.reason,
+            })?;
+            client.restore_catalog_model(&preference).await
         })
     }
 
