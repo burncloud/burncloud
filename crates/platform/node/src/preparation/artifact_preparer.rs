@@ -73,6 +73,11 @@ struct DigestVerification {
     actual_sha256: String,
 }
 
+enum ArtifactAttempt {
+    Complete(PreparedArtifact),
+    DigestMismatch { task_id: i64, path: PathBuf },
+}
+
 impl ArtifactPreparer {
     /// 创建尚未启动下载管理器的工件准备器。
     ///
@@ -406,126 +411,92 @@ impl ArtifactPreparer {
         manager: &DownloadManager,
         request: &ArtifactRequest,
     ) -> Result<PreparedArtifact, ArtifactPrepareError> {
-        let (first_handle, first_path) = self.download_artifact(manager, request).await?;
-        let first_verification = match self
-            .verify_file_digest(&first_path, request.expected_digest())
+        let (task_id, path) = match self.run_artifact_attempt(manager, request).await? {
+            ArtifactAttempt::Complete(receipt) => return Ok(receipt),
+            ArtifactAttempt::DigestMismatch { task_id, path } => (task_id, path),
+        };
+        self.remove_downloaded_file(task_id, &path).await?;
+
+        match self.run_artifact_attempt(manager, request).await? {
+            ArtifactAttempt::Complete(receipt) => Ok(receipt),
+            ArtifactAttempt::DigestMismatch { task_id, path } => {
+                self.remove_downloaded_file(task_id, &path).await?;
+                self.build_receipt(PathBuf::new(), false)
+            }
+        }
+    }
+
+    async fn run_artifact_attempt(
+        &self,
+        manager: &DownloadManager,
+        request: &ArtifactRequest,
+    ) -> Result<ArtifactAttempt, ArtifactPrepareError> {
+        let (handle, path) = self.download_artifact(manager, request).await?;
+        let verification = match self
+            .verify_file_digest(&path, request.expected_digest())
             .await
         {
             Ok(verification) => verification,
             Err(error) => {
-                if let Err(persist_error) = self
-                    .persist_verification_failure(manager, &first_handle, None, &error.to_string())
-                    .await
-                {
-                    tracing::error!(
-                        task_id = first_handle.task_id,
-                        error = ?persist_error,
-                        "文件读取失败后持久化校验失败状态失败"
-                    );
-                }
+                self.log_verification_failure_persistence(
+                    manager,
+                    &handle,
+                    None,
+                    &error.to_string(),
+                    "文件读取失败后持久化校验失败状态失败",
+                )
+                .await;
                 return Err(self
-                    .cleanup_after_verification_error(first_handle.task_id, &first_path, error)
+                    .cleanup_after_verification_error(handle.task_id, &path, error)
                     .await);
             }
         };
-        if first_verification.matches_expected {
+        if verification.matches_expected {
             if let Err(error) = self
-                .persist_verification_success(
-                    manager,
-                    &first_handle,
-                    &first_verification.actual_sha256,
-                )
+                .persist_verification_success(manager, &handle, &verification.actual_sha256)
                 .await
             {
-                return self
-                    .failed_receipt_after_persistence_error(
-                        first_handle.task_id,
-                        &first_path,
-                        error,
-                    )
-                    .await;
+                let receipt = self
+                    .failed_receipt_after_persistence_error(handle.task_id, &path, error)
+                    .await?;
+                return Ok(ArtifactAttempt::Complete(receipt));
             }
-            return self.build_receipt(first_path, true);
+            return Ok(ArtifactAttempt::Complete(self.build_receipt(path, true)?));
         }
 
+        self.log_verification_failure_persistence(
+            manager,
+            &handle,
+            Some(&verification.actual_sha256),
+            "artifact digest mismatch",
+            "摘要不匹配后持久化失败状态失败",
+        )
+        .await;
+        Ok(ArtifactAttempt::DigestMismatch {
+            task_id: handle.task_id,
+            path,
+        })
+    }
+
+    async fn log_verification_failure_persistence(
+        &self,
+        manager: &DownloadManager,
+        handle: &DownloadTaskHandle,
+        actual_sha256: Option<&str>,
+        error_message: &str,
+        log_message: &str,
+    ) {
         if let Err(error) = self
-            .persist_verification_failure(
-                manager,
-                &first_handle,
-                Some(&first_verification.actual_sha256),
-                "artifact digest mismatch",
-            )
+            .persist_verification_failure(manager, handle, actual_sha256, error_message)
             .await
         {
             tracing::error!(
-                task_id = first_handle.task_id,
+                task_id = handle.task_id,
                 error = ?error,
-                "摘要不匹配后持久化失败状态失败，仍按契约执行一次全新下载"
+                message = log_message,
+                "持久化工件校验失败状态时出错"
             );
         }
-        self.remove_downloaded_file(first_handle.task_id, &first_path)
-            .await?;
-
-        let (retry_handle, retry_path) = self.download_artifact(manager, request).await?;
-        let retry_verification = match self
-            .verify_file_digest(&retry_path, request.expected_digest())
-            .await
-        {
-            Ok(verification) => verification,
-            Err(error) => {
-                if let Err(persist_error) = self
-                    .persist_verification_failure(manager, &retry_handle, None, &error.to_string())
-                    .await
-                {
-                    tracing::error!(
-                        task_id = retry_handle.task_id,
-                        error = ?persist_error,
-                        "复验文件读取失败后持久化校验失败状态失败"
-                    );
-                }
-                return Err(self
-                    .cleanup_after_verification_error(retry_handle.task_id, &retry_path, error)
-                    .await);
-            }
-        };
-        if retry_verification.matches_expected {
-            if let Err(error) = self
-                .persist_verification_success(
-                    manager,
-                    &retry_handle,
-                    &retry_verification.actual_sha256,
-                )
-                .await
-            {
-                return self
-                    .failed_receipt_after_persistence_error(
-                        retry_handle.task_id,
-                        &retry_path,
-                        error,
-                    )
-                    .await;
-            }
-            return self.build_receipt(retry_path, true);
-        }
-
-        if let Err(error) = self
-            .persist_verification_failure(
-                manager,
-                &retry_handle,
-                Some(&retry_verification.actual_sha256),
-                "artifact digest mismatch",
-            )
-            .await
-        {
-            tracing::error!(
-                task_id = retry_handle.task_id,
-                error = ?error,
-                "摘要重试失败后持久化失败状态失败，返回空路径失败回执"
-            );
-        }
-        self.remove_downloaded_file(retry_handle.task_id, &retry_path)
-            .await?;
-        self.build_receipt(PathBuf::new(), false)
     }
 
     async fn remove_downloaded_file(

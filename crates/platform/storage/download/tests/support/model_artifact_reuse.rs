@@ -1,3 +1,8 @@
+#![allow(
+    clippy::panic_in_result_fn,
+    reason = "测试断言用于在首个不变量失败时终止用例"
+)]
+
 use std::error::Error;
 use std::sync::Arc;
 use url::Url;

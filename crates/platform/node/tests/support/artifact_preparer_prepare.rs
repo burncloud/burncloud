@@ -1,9 +1,7 @@
 #![allow(clippy::panic_in_result_fn, reason = "测试断言用于报告准备流程失败")]
 
 use super::ArtifactPreparer;
-use crate::preparation::{
-    ArtifactPrepareError, Digest, DigestAlgorithm,
-};
+use crate::preparation::{ArtifactPrepareError, Digest, DigestAlgorithm};
 use url::Url;
 
 #[tokio::test]

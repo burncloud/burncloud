@@ -234,21 +234,14 @@ impl ExecutorRuntime {
             tracing::error!(error = ?error, "Drop 兜底关闭 edl JSON-RPC 失败");
         }
 
+        self.terminate_child_now();
+    }
+
+    fn terminate_child_now(&self) {
         match self.child.try_lock() {
             Ok(mut child) => {
-                let Some(child) = child.as_mut() else {
-                    return;
-                };
-                match child.try_wait() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        if let Err(error) = child.start_kill() {
-                            tracing::error!(error = ?error, "Drop 兜底终止 edl 子进程失败");
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(error = ?error, "Drop 兜底检查 edl 子进程状态失败");
-                    }
+                if let Some(child) = child.as_mut() {
+                    terminate_child_process(child);
                 }
             }
             Err(_) => tracing::error!("Drop 兜底无法取得 edl 子进程句柄"),
@@ -312,6 +305,20 @@ impl ExecutorRuntime {
             .map_err(|error| executor_error("回收 edl 子进程失败", error))?;
         child.take();
         Ok(())
+    }
+}
+
+fn terminate_child_process(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(error) = child.start_kill() {
+                tracing::error!(error = ?error, "Drop 兜底终止 edl 子进程失败");
+            }
+        }
+        Err(error) => {
+            tracing::error!(error = ?error, "Drop 兜底检查 edl 子进程状态失败");
+        }
     }
 }
 

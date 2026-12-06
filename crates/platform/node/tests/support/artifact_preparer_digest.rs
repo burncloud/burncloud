@@ -70,8 +70,8 @@ async fn returns_prepare_failed_when_the_file_cannot_be_opened() {
 }
 
 #[tokio::test]
-async fn verifies_empty_file_and_rejects_an_invalid_path(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn verifies_empty_file_and_rejects_an_invalid_path() -> Result<(), Box<dyn std::error::Error>>
+{
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = std::env::temp_dir().join(format!(
         "burncloud-artifact-empty-{}-{timestamp}.bin",

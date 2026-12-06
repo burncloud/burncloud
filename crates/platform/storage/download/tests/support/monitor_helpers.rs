@@ -2,6 +2,10 @@
     clippy::disallowed_types,
     reason = "JSON-RPC 测试夹具需要构造动态协议响应"
 )]
+#![allow(
+    clippy::panic_in_result_fn,
+    reason = "测试断言用于在首个不变量失败时终止用例"
+)]
 
 use super::*;
 use mockito::Matcher;
@@ -12,6 +16,10 @@ use std::result::Result as TestResult;
 use std::sync::Arc;
 use url::Url;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "测试夹具按 edl JSON-RPC 响应字段逐项构造协议对象"
+)]
 fn task_status_json(
     task_id: &str,
     url: &str,
@@ -143,6 +151,10 @@ async fn resumes_only_when_executor_checkpoint_matches_source_target_and_files(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "集成场景需在同一用例验证重试 RPC 顺序与持久化结果"
+)]
 async fn retry_keeps_stable_task_id_and_replaces_executor_mapping() -> TestResult<(), Box<dyn Error>>
 {
     let mut server = mockito::Server::new_async().await;
