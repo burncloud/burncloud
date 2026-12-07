@@ -201,7 +201,7 @@ fn has_entity_url(value: &str) -> bool {
 async fn read_checkpoint(sidecar: &Path) -> io::Result<Option<ResumeMetadata>> {
     let file = match File::open(sidecar).await {
         Ok(file) => file,
-        // 不存在侧车是首次下载和旧 aria2 任务的正常入口。
+        // 不存在侧车表示首次下载；此时没有可信的本地续传状态。
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };

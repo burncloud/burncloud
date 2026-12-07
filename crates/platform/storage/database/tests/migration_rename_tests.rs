@@ -519,18 +519,20 @@ async fn test_sys_downloads_insert_and_query() {
         .pool();
 
     sqlx::query(
-        "INSERT INTO sys_downloads (gid, status, uris) VALUES ('dl-001', 'waiting', 'http://example.com/file')",
+        "INSERT INTO sys_downloads (url, status, download_dir, filename) \
+         VALUES ('http://example.com/file', 'queued', '/downloads', 'file.bin')",
     )
     .execute(pool)
     .await
     .unwrap_or_else(|e| panic!("insert into sys_downloads failed: {e}"));
 
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM sys_downloads WHERE gid = 'dl-001'")
-            .fetch_one(pool)
-            .await
-            .unwrap_or_else(|e| panic!("select from sys_downloads failed: {e}"));
-    assert_eq!(status, "waiting");
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM sys_downloads WHERE url = 'http://example.com/file'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("select from sys_downloads failed: {e}"));
+    assert_eq!(status, "queued");
 }
 
 #[tokio::test]
@@ -1331,6 +1333,21 @@ async fn test_data_migration_downloads_to_sys_downloads() {
         .execute(&pool)
         .await
         .unwrap_or_else(|e| panic!("insert into old downloads failed: {e}"));
+        sqlx::query("INSERT INTO downloads (gid, status, uris, total_length) VALUES (?, ?, ?, ?)")
+            .bind("mig-dl-2")
+            .bind("unknown")
+            .bind(r#"["ftp://example.invalid/ignored","https://example.invalid/usable"]"#)
+            .bind(2048_i64)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("insert second old download failed: {e}"));
+        sqlx::query(
+            "INSERT INTO downloads (gid, status, uris, total_length) \
+             VALUES ('mig-dl-3', 'completed', '[\"https://example.com/done\"]', 4096)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("insert completed old download failed: {e}"));
 
         pool.close().await;
     }
@@ -1348,13 +1365,40 @@ async fn test_data_migration_downloads_to_sys_downloads() {
         .unwrap_or_else(|_| panic!("no connection"))
         .pool();
 
-    let (status, total): (String, i64) =
-        sqlx::query_as("SELECT status, total_length FROM sys_downloads WHERE gid = 'mig-dl-1'")
-            .fetch_one(pool)
-            .await
-            .unwrap_or_else(|e| panic!("row should exist in sys_downloads: {e}"));
-    assert_eq!(status, "active");
+    let (url, status, total, error): (String, String, i64, Option<String>) = sqlx::query_as(
+        "SELECT url, status, total_length, error FROM sys_downloads \
+         WHERE url = 'http://example.com/mig'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("row should exist in sys_downloads: {e}"));
+    assert_eq!(url, "http://example.com/mig");
+    assert_eq!(status, "failed");
     assert_eq!(total, 1024);
+    assert!(error
+        .as_deref()
+        .is_some_and(|value| value.contains("不会自动恢复")));
+
+    let (url, status, error): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT url, status, error FROM sys_downloads \
+         WHERE url = 'https://example.invalid/usable'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("second row should preserve its usable URL: {e}"));
+    assert_eq!(url, "https://example.invalid/usable");
+    assert_eq!(status, "failed");
+    assert!(error
+        .as_deref()
+        .is_some_and(|value| value.contains("无法识别旧下载状态")));
+
+    let completed_status: String = sqlx::query_scalar(
+        "SELECT status FROM sys_downloads WHERE url = 'https://example.com/done'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("completed row should exist in sys_downloads: {e}"));
+    assert_eq!(completed_status, "succeeded");
 
     assert!(!table_exists(&db, "downloads").await);
 }

@@ -24,6 +24,14 @@ The reconciler may request actions, but it does not own the business implementat
 
 The Node runtime must not create a second HTTP server, listener, or ModelRouter. `Routable` means attachment to the existing BurnCloud routing path.
 
+## 工件准备契约
+
+调用 `ArtifactPreparation::prepare(url: Url, expected_digest: Digest)` 下载并校验工件。
+摘要不匹配返回空路径的 `Failed` 回执；不支持的来源、下载器启动、下载及文件读写 / 删除失败返回
+`ArtifactPrepareError::PrepareFailed`。摘要结果无法持久化时会删除工件并返回空路径的 `Failed`
+回执；管理器关闭重试失败会记录日志，但保留已生成的工件回执。`ArtifactSource::parse` 接受
+`&str`，只允许契约列出的 HTTP(S) 来源主机名。
+
 ## 按代次停止本机模型
 
 从部署事件取得模型标识与进程代次后，调用 `DeploymentService::stop_model_generation(model_id, generation)`。

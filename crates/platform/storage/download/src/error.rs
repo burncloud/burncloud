@@ -1,5 +1,6 @@
 use burncloud_database::DatabaseError;
-use burncloud_download_aria2::Aria2Error;
+use std::error::Error as StdError;
+use std::fmt::{self, Display, Formatter};
 use thiserror::Error;
 
 /// 下载管理和任务执行错误。
@@ -7,8 +8,8 @@ use thiserror::Error;
 pub enum DownloadError {
     #[error("数据库错误：{0}")]
     Database(#[from] DatabaseError),
-    #[error("aria2 错误：{0}")]
-    Aria2(#[from] Aria2Error),
+    #[error("下载执行器错误：{0}")]
+    Executor(#[source] Box<dyn StdError + Send + Sync>),
     /// 原生 HTTP 传输失败；通过错误链保留请求库的原始错误。
     ///
     /// # 注意
@@ -48,3 +49,38 @@ pub enum DownloadError {
 }
 
 pub(super) type Result<T> = std::result::Result<T, DownloadError>;
+
+pub(super) fn executor_message(message: impl Into<String>) -> DownloadError {
+    DownloadError::Executor(Box::new(std::io::Error::other(message.into())))
+}
+
+pub(super) fn executor_error<E>(message: impl Into<String>, source: E) -> DownloadError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    DownloadError::Executor(Box::new(ExecutorErrorContext {
+        message: message.into(),
+        source,
+    }))
+}
+
+#[derive(Debug)]
+struct ExecutorErrorContext<E> {
+    message: String,
+    source: E,
+}
+
+impl<E: Display> Display for ExecutorErrorContext<E> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}：{}", self.message, self.source)
+    }
+}
+
+impl<E> StdError for ExecutorErrorContext<E>
+where
+    E: StdError + 'static,
+{
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.source)
+    }
+}

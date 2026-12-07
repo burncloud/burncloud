@@ -349,6 +349,7 @@ fn native_transfer_errors_use_the_existing_redacted_download_error() {
     let download_errors = [
         DownloadError::from(error),
         DownloadError::from(std::io::Error::other("包含敏感本地路径")),
+        DownloadError::Executor(Box::new(std::io::Error::other("执行器退出"))),
     ];
     for error in download_errors {
         let task_error = task_error_from_download(&error);

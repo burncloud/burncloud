@@ -3,16 +3,19 @@ use std::str::FromStr;
 use burncloud_node_runtime::{ArtifactSource, ArtifactSourceError};
 use url::Url;
 
-const SUPPORTED_HOSTS: [&str; 3] = ["modelscope.cn", "hf-mirror.com", "huggingface.com"];
+const SUPPORTED_HOSTS: [&str; 4] = [
+    "modelscope.cn",
+    "hf-mirror.com",
+    "huggingface.com",
+    "huggingface.co",
+];
 
 #[test]
 fn parses_http_and_https_urls_for_each_supported_host() {
     for host in SUPPORTED_HOSTS {
         for scheme in ["http", "https"] {
-            let source = ArtifactSource::parse(format!(
-                "{scheme}://{host}/models/example/resolve/main/model.gguf"
-            ))
-            .expect("supported URL should parse");
+            let url = format!("{scheme}://{host}/models/example/resolve/main/model.gguf");
+            let source = ArtifactSource::parse(&url).expect("supported URL should parse");
 
             assert!(source.is_http());
             assert_eq!(source.as_http().host_str(), Some(host));
@@ -47,6 +50,10 @@ fn rejects_empty_invalid_scheme_and_unsupported_host_inputs() {
         ArtifactSource::parse("https://example.com/model.gguf"),
         Err(ArtifactSourceError::UnsupportedHost("example.com".into()))
     );
+    assert!(matches!(
+        ArtifactSource::parse("https://files.huggingface.com/model.gguf"),
+        Err(ArtifactSourceError::UnsupportedHost(_))
+    ));
 }
 
 #[test]

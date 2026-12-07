@@ -6,6 +6,7 @@ use sqlx::{any::AnyPoolOptions, AnyPool, ConnectOptions, Executor, Row};
 use std::{error::Error, io, str::FromStr, time::SystemTime};
 
 const VERSION: &str = "0020_local_model_deployments";
+const DOWNLOAD_VERSION: &str = "0021_exquisite_download";
 const COLUMN_NAMES: &[&str] = &[
     "task_id",
     "owner_id",
@@ -69,7 +70,7 @@ async fn prepare_0019(pool: &AnyPool, kind: &str) -> TestResult {
     // 保存升级前的实际下载记录，防止新表迁移意外改写既有下载任务。
     sqlx::query(
         "INSERT INTO sys_downloads (gid, uris, status, total_length, completed_length) \
-         VALUES ('legacy-0019', '[]', 'paused', 4096, 2048)",
+         VALUES ('legacy-0019', '[\"https://example.invalid/legacy-0019\"]', 'paused', 4096, 2048)",
     )
     .execute(pool)
     .await?;
@@ -369,10 +370,12 @@ async fn exercise_upgrade(url: &str, kind: &str) -> TestResult {
         .fetch_one(&baseline)
         .await?;
     check(versions_before == 19, "测试必须从真实0019基线升级")?;
-    let before: (i64, String, String, String, i64, i64) = sqlx::query_as(
-        "SELECT id, gid, uris, status, CAST(total_length AS BIGINT), CAST(completed_length AS BIGINT) \
+    let before: (i64, String, i64, i64) = sqlx::query_as(
+        "SELECT id, uris, CAST(total_length AS BIGINT), CAST(completed_length AS BIGINT) \
          FROM sys_downloads WHERE gid = 'legacy-0019'",
-    ).fetch_one(&baseline).await?;
+    )
+    .fetch_one(&baseline)
+    .await?;
     baseline.close().await;
 
     let database = create_infrastructure_database_with_url(url).await?;
@@ -381,21 +384,70 @@ async fn exercise_upgrade(url: &str, kind: &str) -> TestResult {
         assert_columns(pool, kind).await?;
         assert_indexes_and_constraints(pool, kind).await?;
         assert_inflight_uniqueness(pool, kind).await?;
-        let after: (i64, String, String, String, i64, i64) = sqlx::query_as(
-            "SELECT id, gid, uris, status, CAST(total_length AS BIGINT), CAST(completed_length AS BIGINT) \
-             FROM sys_downloads WHERE gid = 'legacy-0019'",
-        ).fetch_one(pool).await?;
-        check(before == after, "部署迁移不能改写旧下载记录")?;
-        let sql = adapt_sql(kind == "postgres", "SELECT COUNT(*) FROM _schema_migrations WHERE version = ?");
-        let recorded: i64 = sqlx::query_scalar(&sql).bind(VERSION).fetch_one(pool).await?;
+        let download_sql = adapt_sql(
+            kind == "postgres",
+            "SELECT id, url, status, CAST(total_length AS BIGINT), \
+             CAST(completed_length AS BIGINT), error FROM sys_downloads WHERE id = ?",
+        );
+        let after: (i64, String, String, i64, i64, Option<String>) = sqlx::query_as(&download_sql)
+            .bind(before.0)
+            .fetch_one(pool)
+            .await?;
+        check(
+            after.0 == before.0
+                && after.1 == "https://example.invalid/legacy-0019"
+                && after.2 == "failed"
+                && after.3 == before.2
+                && after.4 == before.3,
+            "下载迁移必须保留稳定 ID、来源和进度，并将遗留暂停任务标记失败",
+        )?;
+        check(
+            after
+                .5
+                .as_deref()
+                .is_some_and(|error| error.contains("不会自动恢复")),
+            "迁移后的失败记录必须说明任务不会自动恢复",
+        )?;
+        let sql = adapt_sql(
+            kind == "postgres",
+            "SELECT COUNT(*) FROM _schema_migrations WHERE version = ?",
+        );
+        let recorded: i64 = sqlx::query_scalar(&sql)
+            .bind(VERSION)
+            .fetch_one(pool)
+            .await?;
         check(recorded == 1, "新迁移必须实际登记一次")?;
         MigrationRunner::run(&database).await?;
-        let recorded_again: i64 = sqlx::query_scalar(&sql).bind(VERSION).fetch_one(pool).await?;
+        let recorded_again: i64 = sqlx::query_scalar(&sql)
+            .bind(VERSION)
+            .fetch_one(pool)
+            .await?;
         check(recorded_again == 1, "重复迁移不得重复登记")?;
-        check(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sys_model_deployments")
-            .fetch_one(pool).await? > 0, "重复迁移不得删除部署历史")?;
+        let download_sql = adapt_sql(
+            kind == "postgres",
+            "SELECT COUNT(*) FROM _schema_migrations WHERE version = ?",
+        );
+        let download_recorded: i64 = sqlx::query_scalar(&download_sql)
+            .bind(DOWNLOAD_VERSION)
+            .fetch_one(pool)
+            .await?;
+        check(download_recorded == 1, "下载迁移必须实际登记一次")?;
+        MigrationRunner::run(&database).await?;
+        let download_recorded_again: i64 = sqlx::query_scalar(&download_sql)
+            .bind(DOWNLOAD_VERSION)
+            .fetch_one(pool)
+            .await?;
+        check(download_recorded_again == 1, "重复迁移不得重复登记下载迁移")?;
+        check(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sys_model_deployments")
+                .fetch_one(pool)
+                .await?
+                > 0,
+            "重复迁移不得删除部署历史",
+        )?;
         Ok(())
-    }.await;
+    }
+    .await;
     database.close().await?;
     result
 }
@@ -416,6 +468,14 @@ fn both_catalogues_register_the_same_deployment_schema() -> TestResult {
                 .windows(2)
                 .all(|pair| pair[0].version < pair[1].version),
             "完整迁移版本名必须严格递增",
+        )?;
+        check(
+            migrations
+                .iter()
+                .filter(|migration| migration.version == DOWNLOAD_VERSION)
+                .count()
+                == 1,
+            "每个数据库只能登记一次下载迁移",
         )?;
     }
     check(

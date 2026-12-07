@@ -1,0 +1,64 @@
+name: CI / Download Cross-platform
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: download-cross-platform-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  download-node:
+    name: Download and Node (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo downloads and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: download-node-${{ runner.os }}
+
+      - name: Prepare OpenSSL dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Prepare OpenSSL dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3 pkg-config
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Install exquisite-download executor
+        run: cargo install exquisite-download --version 0.1.4 --locked
+
+      - name: Test download manager and task persistence
+        run: cargo test -p burncloud-download
+
+      - name: Test Node preparation primitives
+        run: cargo test -p burncloud-node-runtime --lib -- --skip downloads_a_supported_artifact_into_models --skip prepares_a_correctly_verified_artifact_once --skip retries_once_and_returns_a_failed_empty_receipt_on_digest_mismatch --skip manager_references_are_reused_and_released_in_order
+
+      - name: Test Node download manager lifecycle
+        run: cargo test -p burncloud-node-runtime --lib -- --include-ignored --exact preparation::artifact_preparer::lifecycle_tests::manager_references_are_reused_and_released_in_order

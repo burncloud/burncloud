@@ -51,7 +51,32 @@ impl HardwareProbe for FakeHardwareProbe {
     }
 }
 
-/// Deterministic fake artifact preparer. It performs no download or file I/O.
+/// 提供固定格式回执的工件准备伪实现，不下载文件、不执行文件 I/O。
+///
+/// # 示例
+///
+/// ```no_run
+/// use burncloud_node_runtime::{ArtifactPreparation, Digest, FakeArtifactPreparer};
+/// use url::Url;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let preparer = FakeArtifactPreparer;
+/// let artifact = preparer
+///     .prepare(
+///         Url::parse("https://modelscope.cn/models/example/resolve/main/model.gguf")?,
+///         Digest::parse(
+///             "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+///         )?,
+///     )
+///     .await?;
+/// assert!(artifact.is_verified());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # 注意
+///
+/// 伪回执不代表文件存在，也不执行摘要验证。
 #[derive(Debug, Clone, Default)]
 pub struct FakeArtifactPreparer;
 
@@ -65,8 +90,6 @@ impl ArtifactPreparation for FakeArtifactPreparer {
     ) -> Result<PreparedArtifact, ArtifactPrepareError> {
         let source = url.to_string();
         // 将来源转换为文件名片段，避免伪回执路径包含平台路径分隔符。
-        // Build the fake receipt under the platform temporary directory so the
-        // resulting path is absolute on Windows, Linux, and macOS alike.
         let local_path = std::env::temp_dir()
             .join("burncloud")
             .join("fake")

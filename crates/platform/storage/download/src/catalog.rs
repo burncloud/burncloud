@@ -1,4 +1,4 @@
-//! 只读模型下载目录；不启动 aria2，不向接口层泄露存储表类型。
+//! 只读模型下载目录；不启动下载执行器，不向接口层泄露存储表类型。
 
 use crate::{DownloadError, DownloadTaskStatus};
 use burncloud_database::Database;
