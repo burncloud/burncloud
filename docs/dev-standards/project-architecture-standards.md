@@ -43,7 +43,7 @@
 | `crates/interfaces/server/` | 构建 Axum 服务和管理接口 | 服务端 Rust 源码、接口文档、测试 | 可依赖平台、领域和公共契约；禁止反向依赖客户端实现 |
 | `crates/interfaces/client/` | 提供 Dioxus 客户端与自动部署交互 | 客户端 Rust 源码、资源、测试 | 通过公共契约访问服务端能力；禁止承载服务端生命周期 |
 | `crates/platform/node/` | 管理本机节点、模型部署和运行时生命周期 | 节点与部署 Rust 源码、测试 | 可依赖存储、配置、领域契约；不依赖 UI |
-| `crates/platform/storage/download/` | 提供原生 HTTP 下载、校验和下载任务能力 | 下载 Rust 源码、测试、README | 可依赖公共配置和网络库；不依赖接口层 |
+| `crates/platform/storage/download/` | 通过 `edl` JSON-RPC 管理常规模型下载任务，并以原生 HTTP 下载运行时归档 | 下载 Rust 源码、任务状态、HTTP 实现、测试与 README | 可依赖数据库、网络库和 `edl` 执行器；不依赖接口层 |
 | `crates/platform/storage/database/` | 提供持久化数据库访问和迁移 | 数据库 Rust 源码、迁移、测试 | 作为基础设施被服务和平台层调用 |
 | `crates/platform/templates/` | 保存可供平台功能复用的 crate 模板 | Rust 模板源码与模板资源 | 可被平台工具读取；不依赖接口层 |
 | `deploy/` | 管理发行期和运行期部署资产 | 运行时清单、说明和脚本 | 只被构建、部署或运行时准备逻辑读取，不承载业务代码 |
