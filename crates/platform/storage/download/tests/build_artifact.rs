@@ -4,13 +4,17 @@ fn edl_is_published_to_the_active_cargo_profile_directory() {
         Ok(path) => path,
         Err(error) => panic!("无法读取测试可执行文件路径：{error}"),
     };
-    let test_binary_dir = match test_executable.parent() {
+    let profile_dir = match test_executable.ancestors().find(|ancestor| {
+        matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("debug" | "release")
+        )
+    }) {
         Some(path) => path,
-        None => panic!("测试可执行文件路径没有父目录"),
-    };
-    let profile_dir = match test_binary_dir.parent() {
-        Some(path) => path,
-        None => panic!("测试可执行文件目录没有 Cargo profile 父目录"),
+        None => panic!(
+            "无法从测试可执行文件路径定位 Cargo profile 目录：{}",
+            test_executable.display()
+        ),
     };
 
     #[cfg(windows)]

@@ -32,3 +32,22 @@
 - 回归测试：Windows x86_64 设置 `RUST_LOG=info` 后执行 `cargo test -p burncloud-download --test build_artifact`，1 passed；验证 EDL 已发布到当前 debug profile 目录。
 - 检查：`cargo fmt --all` 与 `cargo clippy -p burncloud-download --all-targets` 通过。
 - 日志检查：本任务是 Cargo 编译期构建脚本，不处理服务生命周期、业务状态或运行时请求。构建失败通过带上下文的 `BuildError` 和 Cargo 构建错误输出；未记录运行时数据或敏感信息。
+
+## 后续回归修复（2026-12-09）
+
+### 修改的信息
+
+- 修正构建产物集成测试定位 Cargo profile 的方式。测试从 `current_exe()` 路径由近到远遍历祖先目录，选择第一个名称为 `debug` 或 `release` 的目录，不再依赖固定父目录层数。
+- 保留 Windows `edl.exe`、Unix `edl` 和 Unix 执行权限检查。
+
+### 修改的文件与文件内位置
+
+- `crates/platform/storage/download/tests/build_artifact.rs`
+  - `edl_is_published_to_the_active_cargo_profile_directory`：从测试可执行文件祖先中定位 profile，并在无法定位时输出可执行文件路径。
+
+### 检查结果
+
+- `cargo fmt --all`：通过。
+- `cargo clippy -p burncloud-download --all-targets`：通过。
+- 回归测试未在编码阶段运行，按阶段流程留待测试阶段执行。
+- 日志检查：本次仅调整测试路径解析，不涉及运行时服务、业务状态或敏感信息。
