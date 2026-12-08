@@ -6,7 +6,7 @@
 | --- | --- |
 | 测试流程序号 | 8 |
 | 流程文档 | `1-unit-whitebox-test-process.md`、`2-integration-whitebox-test-process.md`、`3-real-deployment-blackbox-test-process.md` |
-| 执行时间 | 2026-12-08 14:00 ~ 19:23（Asia/Shanghai，包含流程修订后的复测） |
+| 执行时间 | 原测试 2026-12-08 14:00 ~ 19:23；Cargo `OUT_DIR` 修复后的增量复测完成于 2026-12-08 21:20（Asia/Shanghai） |
 | 执行环境 | Windows NT 10.0.26200.0，x86_64-pc-windows-msvc；rustc 1.98.1；cargo 1.98.1 |
 | 测试日志等级 | `RUST_LOG=info` |
 | 真实部署黑盒人类审核结论 | 已确认 |
@@ -45,7 +45,26 @@ Windows x86_64 范围内 15 个场景均已执行并通过。此前首次执行�
 | `D-003` | 无效显式路径失败且不回退 | 在 `http://127.0.0.1:58244` 启动独立服务；`PATH` 和 staging 目录均有有效 `edl.exe`，`BURNCLOUD_EDL_PATH` 指向 staging 下不存在的 `missing\edl.exe`；使用与 D-002 相同的请求体和 JWT POST | 返回 HTTP 503 `download_service_unavailable`，消息为“模型下载服务暂时不可用”。日志包含显式配置路径及系统错误 `(os error 3)`；SQLite `sys_downloads` 记录数为 0，未启动 EDL 子进程，证明没有回退到有效自动候选。 | 通过 |
 | `D-004` | Windows ZIP 与 installer staging | PowerShell 按 `.github/workflows/cd-release.yml` 复制 release 二进制并创建 ZIP，读取归档条目并检查 `install.bat` | release ZIP 含 `burncloud.exe, edl.exe`；installer ZIP 含 `burncloud.exe, edl.exe, install.bat`；两条复制命令检查均为 `True`，修正本地数组比较表达式后所有断言通过。 | 通过 |
 
-## 4. 修复与环境处理
+## 4. Cargo OUT_DIR 修复后的 Windows 增量复测
+
+本轮修复 `build.rs` 对 Cargo `OUT_DIR` 父级数量的固定假设。此前记录的 15 个 Windows 场景仍以第 3 节结果为准；本次定向复测覆盖 debug/release 主程序构建、EDL 产物和下载管理器/API 测试。没有重跑真实 ModelScope 下载或 Node 生命周期黑盒场景。
+
+增量复测环境为 Windows 11 10.0.26200.0、`x86_64-pc-windows-msvc`、rustc/cargo 1.98.1，完成时间为 2026-12-08 21:20（Asia/Shanghai）。
+
+命令均在 PowerShell 中执行，并设置 `$env:CARGO_TARGET_DIR='C:\Users\34082\AppData\Local\Temp\burncloud-dev8-test-resources\cargo-target-windows'` 与 `$env:RUST_LOG='info'`；API 测试另设 `$env:CARGO_BUILD_JOBS='1'`。
+
+| 场景 | 执行命令 / 操作 | 实际结果 | 结论 |
+| --- | --- | --- | --- |
+| 构建回归 | `cargo test -p burncloud-download --test build_artifact` | 1 passed；测试构建成功，当前 debug profile 下存在 `edl.exe`。 | 通过 |
+| debug 构建 | `cargo build --bin burncloud`；检查 `$CARGO_TARGET_DIR\debug\burncloud.exe`、`$CARGO_TARGET_DIR\debug\edl.exe`；执行 `$CARGO_TARGET_DIR\debug\edl.exe --help` | 构建成功，主程序和 EDL 均存在；EDL 帮助命令退出码为 0。 | 通过 |
+| release 构建 | `cargo build --release --bin burncloud`；检查 `$CARGO_TARGET_DIR\release\burncloud.exe`、`$CARGO_TARGET_DIR\release\edl.exe`；执行 `$CARGO_TARGET_DIR\release\edl.exe --help` | 构建成功，主程序和 EDL 均存在；EDL 帮助命令退出码为 0。构建输出含既有 `composer_key` 未使用和 linker stdout 警告。 | 通过 |
+| 下载管理器全量测试 | `cargo test -p burncloud-download` | 单测 57 passed、1 ignored；新增构建产物集成测试 1 passed；错误来源集成测试 2 passed；公开接口集成测试 3 passed；doc-tests 29 passed。ignored 项需真实访问 Gitee Release。 | 通过 |
+| 模型下载 API | `cargo test -p burncloud-server api::model_download::tests::` | 11 passed、0 failed、171 filtered。 | 通过 |
+| 提交后静态检查 | `cargo fmt --all -- --check`；`cargo clippy -p burncloud-download --all-targets`；`git diff --check` | 三项均通过。 | 通过 |
+
+本轮未测试 `build.rs` 的失败分支，也未在 Linux/macOS 执行；跨平台构建结果等待 PR CI。
+
+## 5. 修复与环境处理
 
 - `burncloud-server` 首次并行编译测试目标时，Windows 页面文件不足，rustc 报 LLVM out of memory，后续出现无效元数据错误。设置 `CARGO_BUILD_JOBS=1` 后重跑，编译完成并进入测试；这是已恢复的本机资源问题。
 - 首次真实启动 harness 将 `BURNCLOUD_EDL_PATH` 作为空字符串传给子进程，得到 HTTP 500。改用显式移除该变量的 `ProcessStartInfo` 后，debug/release 均复测通过。
@@ -53,10 +72,10 @@ Windows x86_64 范围内 15 个场景均已执行并通过。此前首次执行�
 - 本次 D-002 初次启动时，隔离 SQLite URL 的 PowerShell 插值格式有误，服务未启动；修正为绝对正斜杠路径并界定查询参数变量后启动成功。此为本地测试环境配置问题，未修改业务代码。
 - D-004 首次校验命令使用了不适合比较两个数组的 PowerShell 运算符，导致本地断言返回 false；改为排序后比较归档条目序列并复核同一 ZIP 后通过。归档文件本身与安装脚本均符合预期。
 - `verify_artifacts.py` 首次运行因 Windows 控制台 GBK 编码无法输出 `✓` 而报 `UnicodeEncodeError`；设置 `PYTHONIOENCODING=utf-8` 后重跑，产物校验通过。
-- 未修改业务代码或测试代码。
+- 第 3 节原场景的环境修复未修改业务代码或测试代码；Cargo `OUT_DIR` 缺陷修复及新增回归测试见第 4 节。
 - 用户要求保留临时产物；本轮未删除测试目录、日志、数据库、下载文件、staging 或归档。所有 BurnCloud 与 EDL 测试进程均已停止，进程检查为 0。
 
-## 5. 测试资源与清理
+## 6. 测试资源与清理
 
 | 资源 | 版本 / 地址 | 准备状态 |
 | --- | --- | --- |
