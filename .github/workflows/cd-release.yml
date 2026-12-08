@@ -149,9 +149,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $host = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
-          if ($host -ne $env:RELEASE_TARGET) {
-            throw "Rust host target '$host' does not match '$env:RELEASE_TARGET'."
+          $rustHost = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
+          if ($rustHost -ne $env:RELEASE_TARGET) {
+            throw "Rust host target '$rustHost' does not match '$env:RELEASE_TARGET'."
           }
           if (-not (Test-Path target/release/burncloud.exe -PathType Leaf)) {
             throw "The Windows application executable was not built."
