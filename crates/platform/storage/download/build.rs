@@ -98,11 +98,9 @@ fn profile_output_dir(out_dir: &Path, target: &str, profile: &str) -> Result<Pat
         return Err(BuildError::InvalidOutDir(out_dir.to_path_buf()));
     }
 
-    let package_output_dir = out_dir
-        .parent()
-        .ok_or_else(|| BuildError::InvalidOutDir(out_dir.to_path_buf()))?;
-    let build_dir = package_output_dir
-        .parent()
+    let build_dir = out_dir
+        .ancestors()
+        .find(|path| path.file_name() == Some(OsStr::new("build")))
         .ok_or_else(|| BuildError::InvalidOutDir(out_dir.to_path_buf()))?;
     let current_profile_dir = build_dir
         .parent()
@@ -113,10 +111,6 @@ fn profile_output_dir(out_dir: &Path, target: &str, profile: &str) -> Result<Pat
     let target_output_dir = current_profile_dir
         .parent()
         .ok_or_else(|| BuildError::InvalidOutDir(out_dir.to_path_buf()))?;
-
-    if build_dir.file_name() != Some(OsStr::new("build")) {
-        return Err(BuildError::InvalidOutDir(out_dir.to_path_buf()));
-    }
 
     let target_dir_name = target_output_dir.file_name().and_then(OsStr::to_str);
     let target_dir_parent_name = target_output_dir
