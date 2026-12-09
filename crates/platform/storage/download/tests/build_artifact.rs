@@ -1,31 +1,21 @@
 #[test]
-fn edl_is_published_to_the_active_cargo_profile_directory() {
-    let test_executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => panic!("无法读取测试可执行文件路径：{error}"),
-    };
-    let profile_dir = match test_executable.ancestors().find(|ancestor| {
-        matches!(
-            ancestor.file_name().and_then(|name| name.to_str()),
-            Some("debug" | "release")
-        )
-    }) {
-        Some(path) => path,
-        None => panic!(
-            "无法从测试可执行文件路径定位 Cargo profile 目录：{}",
-            test_executable.display()
-        ),
-    };
+fn compiled_edl_path_points_to_the_target_executable() {
+    let edl_path = std::path::Path::new(env!("BURNCLOUD_EDL_PATH"));
 
     #[cfg(windows)]
     let edl_filename = "edl.exe";
     #[cfg(not(windows))]
     let edl_filename = "edl";
 
-    let edl_path = profile_dir.join(edl_filename);
+    assert_eq!(
+        edl_path.file_name().and_then(|name| name.to_str()),
+        Some(edl_filename),
+        "编译期 EDL 路径使用了错误的平台文件名：{}",
+        edl_path.display()
+    );
     assert!(
         edl_path.is_file(),
-        "Cargo profile 目录中缺少 EDL：{}",
+        "编译期 EDL 路径不存在或不是文件：{}",
         edl_path.display()
     );
 
