@@ -20,14 +20,19 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            edl_executable: edl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            edl_executable: edl
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            edl_executable: edl.exe
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            edl_executable: edl
           - os: macos-latest
             target: aarch64-apple-darwin
+            edl_executable: edl
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -36,6 +41,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       BUILD_TARGET: ${{ matrix.target }}
+      EDL_EXECUTABLE: ${{ matrix.edl_executable }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
     steps:
       - name: Checkout
@@ -64,6 +71,9 @@ jobs:
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      - name: Remove stale download build artifacts
+        run: cargo clean -p burncloud-download
+
       - name: Build application and matching EDL
         run: cargo build --release --bin burncloud
 
@@ -73,8 +83,22 @@ jobs:
         run: |
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test "$host" = "$BUILD_TARGET"
-          test -f target/release/burncloud
-          test -x target/release/edl
+          test -f "$CARGO_TARGET_DIR/release/burncloud"
+
+          out_dirs=("$CARGO_TARGET_DIR"/release/build/burncloud-download-*/out)
+          edl_sources=()
+          for out_dir in "${out_dirs[@]}"; do
+            source="$out_dir/$EDL_EXECUTABLE"
+            if [[ -f "$source" ]]; then
+              edl_sources+=("$source")
+            fi
+          done
+          if [[ "${#edl_sources[@]}" -ne 1 ]]; then
+            printf 'Expected one matching EDL in Cargo OUT_DIR, found %s\n' "${#edl_sources[@]}" >&2
+            printf '%s\n' "${edl_sources[@]}" >&2
+            exit 1
+          fi
+          test -x "${edl_sources[0]}"
 
       - name: Verify Windows application target and EDL
         if: runner.os == 'Windows'
@@ -84,11 +108,20 @@ jobs:
           if ($rustHost -ne $env:BUILD_TARGET) {
             throw "Rust host target '$rustHost' does not match '$env:BUILD_TARGET'."
           }
-          if (-not (Test-Path target/release/burncloud.exe -PathType Leaf)) {
+          if (-not (Test-Path "$env:CARGO_TARGET_DIR\release\burncloud.exe" -PathType Leaf)) {
             throw "The Windows application executable was not built."
           }
-          if (-not (Test-Path target/release/edl.exe -PathType Leaf)) {
-            throw "The matching Windows EDL executable was not built."
+          $buildDirectories = Get-ChildItem -Path "$env:CARGO_TARGET_DIR\release\build" -Directory -Filter 'burncloud-download-*'
+          $edlCandidates = @(
+            foreach ($buildDirectory in $buildDirectories) {
+              $candidate = Join-Path $buildDirectory.FullName "out\$env:EDL_EXECUTABLE"
+              if (Test-Path $candidate -PathType Leaf) {
+                $candidate
+              }
+            }
+          )
+          if ($edlCandidates.Count -ne 1) {
+            throw "Expected one matching EDL in Cargo OUT_DIR, found $($edlCandidates.Count)."
           }
 
       - name: Test download manager and task persistence
