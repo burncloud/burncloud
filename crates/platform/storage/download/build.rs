@@ -61,14 +61,6 @@ fn main() {
             "cargo:rustc-env=BURNCLOUD_EDL_PATH={}",
             published_path.display()
         );
-        println!(
-            "cargo:rustc-env=BURNCLOUD_EDL_DEBUG_DIR={}",
-            out_dir.display()
-        );
-        println!(
-            "cargo:rustc-env=BURNCLOUD_EDL_RELEASE_DIR={}",
-            out_dir.display()
-        );
 
         Ok(())
     })();

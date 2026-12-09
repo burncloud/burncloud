@@ -3,11 +3,9 @@
     reason = "测试中的临时路径和固定候选文件均由用例创建"
 )]
 
-use super::{
-    find_edl_executable_with, resolve_edl_executable_with, validate_edl_candidate,
-    EDL_EXECUTABLE_NAME,
-};
+use super::{resolve_edl_executable_with, validate_edl_candidate, EDL_EXECUTABLE_NAME};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 fn create_file(directory: &Path, filename: &str, executable: bool) -> PathBuf {
@@ -34,142 +32,89 @@ fn create_candidate(directory: &Path) -> PathBuf {
 }
 
 #[test]
-fn explicit_path_is_validated_without_automatic_fallback() {
+fn compiled_path_precedes_application_directory_and_path_without_path() {
     let directory = tempfile::tempdir().expect("临时目录应可创建");
-    let explicit = create_file(
-        directory.path(),
-        if cfg!(windows) {
-            "custom-edl.exe"
-        } else {
-            "custom-edl"
-        },
-        true,
-    );
-    let automatic_fallback_called = std::cell::Cell::new(false);
-
-    let result = find_edl_executable_with(Some(explicit.clone()), || {
-        automatic_fallback_called.set(true);
-        Err(super::executor_message("不应执行自动搜索"))
-    });
-
-    assert_eq!(result.expect("有效显式路径应返回"), explicit);
-    assert!(!automatic_fallback_called.get());
-
-    let invalid = directory.path().join("missing-edl");
-    let error = find_edl_executable_with(Some(invalid.clone()), || {
-        automatic_fallback_called.set(true);
-        Err(super::executor_message("不应执行自动搜索"))
-    })
-    .expect_err("无效显式路径应失败");
-    let message = error.to_string();
-    assert!(message.contains(&invalid.display().to_string()));
-    assert!(message.contains("读取候选文件失败"));
-    assert!(!automatic_fallback_called.get());
-
-    let error = find_edl_executable_with(Some(PathBuf::new()), || {
-        automatic_fallback_called.set(true);
-        Err(super::executor_message("不应执行自动搜索"))
-    })
-    .expect_err("空显式路径应失败");
-    assert!(error.to_string().contains("<空路径>"));
-    assert!(!automatic_fallback_called.get());
-}
-
-#[test]
-fn executable_directory_precedes_workspace_and_lower_sources() {
-    let directory = tempfile::tempdir().expect("临时目录应可创建");
+    let compiled_candidate = create_candidate(&directory.path().join("compiled"));
     let executable_dir = directory.path().join("application");
     let executable_path = executable_dir.join("burncloud");
-    let executable_candidate = create_candidate(&executable_dir);
-    let debug_candidate = create_candidate(&directory.path().join("debug"));
-    let _release_candidate = create_candidate(&directory.path().join("release"));
-    let _path_candidate = create_candidate(&directory.path().join("path"));
-    let path = std::env::join_paths([directory.path().join("path")]).expect("测试 PATH 应可构造");
-
-    let resolved = resolve_edl_executable_with(
-        Ok(executable_path.clone()),
-        &directory.path().join("debug"),
-        &directory.path().join("release"),
-        Some(path.clone()),
-    )
-    .expect("主程序同目录候选应优先");
-    assert_eq!(resolved, executable_candidate);
-
-    let invalid_executable_candidate = executable_dir.join(EDL_EXECUTABLE_NAME);
-    fs::remove_file(&executable_candidate).expect("可移除主程序同目录候选");
-    fs::create_dir_all(&invalid_executable_candidate).expect("无效候选目录应可创建");
-
-    let resolved = resolve_edl_executable_with(
-        Ok(executable_path),
-        &directory.path().join("debug"),
-        &directory.path().join("release"),
-        Some(path),
-    )
-    .expect("无效的程序目录候选后应继续搜索");
-
-    assert_eq!(resolved, debug_candidate);
-}
-
-#[test]
-fn workspace_release_directory_precedes_path() {
-    let directory = tempfile::tempdir().expect("临时目录应可创建");
-    let executable_dir = directory.path().join("application");
-    fs::create_dir_all(&executable_dir).expect("应用目录应可创建");
-    let release_dir = directory.path().join("release");
-    let release_candidate = create_candidate(&release_dir);
+    let _application_candidate = create_candidate(&executable_dir);
     let path_candidate = create_candidate(&directory.path().join("path"));
     let path = std::env::join_paths([path_candidate.parent().expect("候选应有父目录")])
         .expect("测试 PATH 应可构造");
 
-    let resolved = resolve_edl_executable_with(
-        Ok(executable_dir.join("burncloud")),
-        &directory.path().join("debug"),
-        &release_dir,
-        Some(path),
-    )
-    .expect("release 候选应优先于 PATH");
+    let resolved =
+        resolve_edl_executable_with(&compiled_candidate, Ok(executable_path.clone()), Some(path))
+            .expect("编译期候选应优先");
+    assert_eq!(resolved, compiled_candidate);
 
-    assert_eq!(resolved, release_candidate);
+    let resolved = resolve_edl_executable_with(&compiled_candidate, Ok(executable_path), None)
+        .expect("没有 PATH 时仍应使用编译期 EDL");
+    assert_eq!(resolved, compiled_candidate);
 }
 
 #[test]
-fn path_is_used_after_workspace_candidates_and_missing_path_is_reported() {
+fn application_directory_precedes_path_after_compiled_candidate_fails() {
     let directory = tempfile::tempdir().expect("临时目录应可创建");
     let application_dir = directory.path().join("application");
-    fs::create_dir_all(&application_dir).expect("应用目录应可创建");
-    let debug_dir = directory.path().join("debug");
-    let release_dir = directory.path().join("release");
+    let application_candidate = create_candidate(&application_dir);
     let path_candidate = create_candidate(&directory.path().join("path"));
     let path = std::env::join_paths([path_candidate.parent().expect("候选应有父目录")])
         .expect("测试 PATH 应可构造");
+    let compiled_candidate = directory
+        .path()
+        .join("missing-compiled")
+        .join(EDL_EXECUTABLE_NAME);
 
     let resolved = resolve_edl_executable_with(
+        &compiled_candidate,
         Ok(application_dir.join("burncloud")),
-        &debug_dir,
-        &release_dir,
         Some(path),
     )
-    .expect("PATH 候选应在 workspace 目录后找到");
+    .expect("主程序目录候选应优先于 PATH");
+    assert_eq!(resolved, application_candidate);
+}
+
+#[test]
+fn path_is_used_after_invalid_higher_sources_and_failures_are_reported() {
+    let directory = tempfile::tempdir().expect("临时目录应可创建");
+    let application_dir = directory.path().join("application");
+    let application_candidate = application_dir.join(EDL_EXECUTABLE_NAME);
+    fs::create_dir_all(&application_candidate).expect("无效候选目录应可创建");
+    let path_candidate = create_candidate(&directory.path().join("path"));
+    let path = std::env::join_paths([path_candidate.parent().expect("候选应有父目录")])
+        .expect("测试 PATH 应可构造");
+    let compiled_candidate = directory
+        .path()
+        .join("missing-compiled")
+        .join(EDL_EXECUTABLE_NAME);
+    let executable_path = application_dir.join("burncloud");
+
+    let resolved =
+        resolve_edl_executable_with(&compiled_candidate, Ok(executable_path.clone()), Some(path))
+            .expect("高优先级候选无效后应继续搜索 PATH");
     assert_eq!(resolved, path_candidate);
 
-    let error = resolve_edl_executable_with(
-        Ok(application_dir.join("burncloud")),
-        &debug_dir,
-        &release_dir,
-        None,
-    )
-    .expect_err("没有候选时应返回诊断");
+    fs::remove_dir(&application_candidate).expect("可移除无效的程序目录候选");
+    let error = resolve_edl_executable_with(&compiled_candidate, Ok(executable_path), None)
+        .expect_err("所有文件候选不可用时应返回诊断");
     let message = error.to_string();
+    assert!(message.contains(&compiled_candidate.display().to_string()));
     assert!(message.contains(
         &application_dir
             .join(EDL_EXECUTABLE_NAME)
             .display()
             .to_string()
     ));
-    assert!(message.contains(&debug_dir.join(EDL_EXECUTABLE_NAME).display().to_string()));
-    assert!(message.contains(&release_dir.join(EDL_EXECUTABLE_NAME).display().to_string()));
     assert!(message.contains("PATH"));
     assert!(message.contains("环境变量 PATH 未设置"));
+
+    let error = resolve_edl_executable_with(
+        &compiled_candidate,
+        Err(io::Error::other("current_exe 不可用")),
+        None,
+    )
+    .expect_err("current_exe 和其他来源不可用时应返回诊断");
+    assert!(error.to_string().contains("读取当前进程路径失败"));
 }
 
 #[test]
@@ -181,11 +126,21 @@ fn candidate_validation_checks_file_type_and_platform_permissions() {
 
     #[cfg(unix)]
     {
-        let path = create_file(directory.path(), "non-executable", false);
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = create_file(directory.path(), EDL_EXECUTABLE_NAME, false);
         assert!(validate_edl_candidate(&path)
             .expect_err("缺少执行位的文件不能作为 EDL")
             .contains("没有执行权限"));
-        let executable = create_file(directory.path(), "custom-edl", true);
+
+        let unexpected = create_file(&directory.path().join("unexpected"), "custom-edl", true);
+        assert!(validate_edl_candidate(&unexpected)
+            .expect_err("Unix EDL 必须使用标准文件名")
+            .contains(EDL_EXECUTABLE_NAME));
+
+        let executable = create_candidate(&directory.path().join("valid"));
+        let metadata = fs::metadata(&executable).expect("有效候选元数据应可读取");
+        assert_ne!(metadata.permissions().mode() & 0o111, 0);
         assert!(validate_edl_candidate(&executable).is_ok());
     }
 
@@ -193,9 +148,9 @@ fn candidate_validation_checks_file_type_and_platform_permissions() {
     {
         let invalid = create_file(directory.path(), "edl", true);
         assert!(validate_edl_candidate(&invalid)
-            .expect_err("Windows EDL 必须使用 exe 后缀")
-            .contains(".exe"));
-        let executable = create_file(directory.path(), "custom-edl.exe", true);
+            .expect_err("Windows EDL 必须使用 edl.exe")
+            .contains(EDL_EXECUTABLE_NAME));
+        let executable = create_candidate(&directory.path().join("valid"));
         assert!(validate_edl_candidate(&executable).is_ok());
     }
 }
