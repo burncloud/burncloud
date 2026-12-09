@@ -23,7 +23,7 @@ fn compiled_edl_path_points_to_the_target_executable() {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let metadata = match std::fs::metadata(&edl_path) {
+        let metadata = match std::fs::metadata(edl_path) {
             Ok(metadata) => metadata,
             Err(error) => panic!("无法读取 EDL 文件元数据：{error}"),
         };

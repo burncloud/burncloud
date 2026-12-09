@@ -52,8 +52,9 @@ fn main() {
             .map(PathBuf::from)
             .ok_or_else(|| BuildError::InvalidOutDir(PathBuf::from("Cargo OUT_DIR 未设置")))?;
 
-        let install_root = out_dir
-            .join(format!("edl-install-{EDL_VERSION}"))
+        let install_root = env::temp_dir()
+            .join("burncloud-edl-install")
+            .join(EDL_VERSION)
             .join(&target);
         let source = install_edl(&target, filename, &install_root)?;
         let published_path = publish_edl(&source, &out_dir, filename)?;
@@ -103,7 +104,7 @@ fn install_edl(target: &str, filename: &str, install_root: &Path) -> Result<Path
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let isolated_target_dir = install_root.join("target");
+    let isolated_target_dir = env::temp_dir().join("burncloud-edl-target").join(target);
     // 独立 target 目录可避免嵌套 cargo install 与外层 Cargo 共用构建锁。
     let output = Command::new(cargo)
         .args([

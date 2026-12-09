@@ -164,14 +164,15 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          out_dirs=("$CARGO_TARGET_DIR"/release/build/burncloud-download-*/out)
           edl_sources=()
-          for out_dir in "${out_dirs[@]}"; do
-            source="$out_dir/$EDL_EXECUTABLE"
-            if [[ -f "$source" ]]; then
+          while IFS= read -r -d '' source; do
+            out_dir="$(dirname "$source")"
+            parent_name="$(basename "$(dirname "$out_dir")")"
+            crate_name="$(basename "$(dirname "$(dirname "$out_dir")")")"
+            if [[ "$parent_name" == burncloud-download-* || "$crate_name" == burncloud-download ]]; then
               edl_sources+=("$source")
             fi
-          done
+          done < <(find "$CARGO_TARGET_DIR/release/build" -type f -path "*/out/$EDL_EXECUTABLE" -print0)
           if [[ "${#edl_sources[@]}" -ne 1 ]]; then
             printf 'Expected one matching EDL in Cargo OUT_DIR, found %s\n' "${#edl_sources[@]}" >&2
             printf '%s\n' "${edl_sources[@]}" >&2
@@ -241,14 +242,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $buildDirectories = Get-ChildItem -Path "$env:CARGO_TARGET_DIR\release\build" -Directory -Filter 'burncloud-download-*'
           $edlCandidates = @(
-            foreach ($buildDirectory in $buildDirectories) {
-              $candidate = Join-Path $buildDirectory.FullName "out\$env:EDL_EXECUTABLE"
-              if (Test-Path $candidate -PathType Leaf) {
-                $candidate
-              }
-            }
+            Get-ChildItem -Path "$env:CARGO_TARGET_DIR\release\build" -File -Filter $env:EDL_EXECUTABLE -Recurse |
+              Where-Object {
+                $parentName = $_.Directory.Parent.Name
+                $crateName = $_.Directory.Parent.Parent.Name
+                $parentName -like 'burncloud-download-*' -or $crateName -eq 'burncloud-download'
+              } |
+              ForEach-Object FullName
           )
           if ($edlCandidates.Count -ne 1) {
             throw "Expected one matching EDL in Cargo OUT_DIR, found $($edlCandidates.Count)."
