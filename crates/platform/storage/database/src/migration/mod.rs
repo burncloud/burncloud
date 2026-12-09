@@ -10,6 +10,7 @@
 
 mod sqlite_0017;
 mod sqlite_0019;
+mod sqlite_0021;
 
 use crate::{Database, DatabaseError, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -122,6 +123,14 @@ const MIGRATIONS_SQLITE: &[Migration] = &[
         version: "0020_download_model_identity",
         sql: MODEL_DOWNLOAD_IDENTITY,
     },
+    Migration {
+        version: "0020_local_model_deployments",
+        sql: include_str!("../../migrations/sqlite/0020_local_model_deployments.sql"),
+    },
+    Migration {
+        version: "0021_exquisite_download",
+        sql: include_str!("../../migrations/sqlite/0021_exquisite_download.sql"),
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -209,6 +218,14 @@ const MIGRATIONS_POSTGRES: &[Migration] = &[
         version: "0020_download_model_identity",
         sql: MODEL_DOWNLOAD_IDENTITY,
     },
+    Migration {
+        version: "0020_local_model_deployments",
+        sql: include_str!("../../migrations/postgres/0020_local_model_deployments.sql"),
+    },
+    Migration {
+        version: "0021_exquisite_download",
+        sql: include_str!("../../migrations/postgres/0021_exquisite_download.sql"),
+    },
 ];
 
 /// Convert a migration file into executable statements.
@@ -273,7 +290,10 @@ impl MigrationRunner {
                 continue;
             }
 
-            if migration.version == "0017_fix_bool_columns" && kind == "sqlite" {
+            if migration.version == "0021_exquisite_download" {
+                apply_download_migration(pool, migration, &kind).await?;
+                continue;
+            } else if migration.version == "0017_fix_bool_columns" && kind == "sqlite" {
                 sqlite_0017::apply(pool).await?;
             } else if migration.version == "0019_download_stable_identity" && kind == "sqlite" {
                 sqlite_0019::apply(pool).await?;
@@ -344,6 +364,45 @@ impl MigrationRunner {
     }
 }
 
+// 让下载表 DDL 与版本登记共用失败边界，避免失败迁移被误记为已完成。
+#[tracing::instrument(
+    skip(pool, migration),
+    fields(migration = migration.version, database_kind = kind),
+    err
+)]
+async fn apply_download_migration(
+    pool: &sqlx::AnyPool,
+    migration: &Migration,
+    kind: &str,
+) -> Result<()> {
+    tracing::info!(
+        migration = migration.version,
+        database_kind = kind,
+        "开始迁移下载任务表"
+    );
+
+    apply_download_migration_steps(pool, migration, kind).await?;
+    tracing::info!(
+        migration = migration.version,
+        database_kind = kind,
+        "下载任务表迁移完成"
+    );
+    Ok(())
+}
+
+async fn apply_download_migration_steps(
+    pool: &sqlx::AnyPool,
+    migration: &Migration,
+    kind: &str,
+) -> Result<()> {
+    if kind == "sqlite" {
+        sqlite_0021::apply(pool).await?;
+    } else {
+        MigrationRunner::apply_sql(pool, migration).await?;
+    }
+    MigrationRunner::mark_applied(pool, migration.version, kind).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::migration_statements;
@@ -374,3 +433,6 @@ mod tests {
         assert!(migration_statements("-- comment; only\n; ;\n-- another").is_empty());
     }
 }
+
+#[cfg(test)]
+mod local_deployments_tests;

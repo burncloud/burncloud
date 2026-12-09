@@ -158,14 +158,19 @@ fn model_status_route_documents_verified_artifact_eligibility() {
 }
 
 #[test]
-fn model_download_route_is_public_with_stable_schemas_and_errors() {
+fn model_download_routes_match_the_task_snapshot_contract() {
     let value = serde_json::to_value(generate_openapi_spec()).expect("OpenAPI 应可序列化");
-    let operation = &value["paths"]["/api/node/models/download"]["post"];
+    let paths = &value["paths"];
+    let schemas = &value["components"]["schemas"];
+    let post = &paths["/api/node/models/download"]["post"];
+    let task_path = &paths["/api/node/models/download/{task_id}"];
+    let get = &task_path["get"];
+    let delete = &task_path["delete"];
 
-    assert_eq!(operation["operationId"], "downloadNodeModel");
-    assert_eq!(operation["security"], serde_json::json!([]));
+    assert_eq!(post["operationId"], "downloadNodeModel");
+    assert_eq!(post["security"], serde_json::json!([]));
     assert_eq!(
-        value["components"]["schemas"]["DownloadModelRequest"]["required"],
+        schemas["DownloadModelRequest"]["required"],
         serde_json::json!([
             "model",
             "source",
@@ -176,24 +181,88 @@ fn model_download_route_is_public_with_stable_schemas_and_errors() {
         ])
     );
     assert_eq!(
-        value["components"]["schemas"]["DownloadModelData"]["properties"]["status"]["enum"],
-        serde_json::json!(["verified"])
+        post["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DownloadModelResponse"
     );
     assert_eq!(
-        value["components"]["schemas"]["ModelDownloadErrorResponse"]["properties"]["error"]
-            ["properties"]["code"]["enum"],
+        schemas["DownloadTaskState"]["enum"],
         serde_json::json!([
-            "invalid_download_request",
-            "checksum_mismatch",
-            "download_failed",
-            "download_service_unavailable",
-            "download_storage_failed"
+            "queued",
+            "downloading",
+            "verifying",
+            "succeeded",
+            "failed",
+            "cancelled"
         ])
     );
-    for status in ["400", "422", "500", "502", "503"] {
+    assert_eq!(
+        schemas["DownloadTaskSnapshot"]["required"],
+        serde_json::json!([
+            "task_id",
+            "status",
+            "model",
+            "source",
+            "revision",
+            "variant_id",
+            "completed_bytes",
+            "total_bytes",
+            "download_speed",
+            "error",
+            "local_path",
+            "actual_sha256"
+        ])
+    );
+    assert_eq!(
+        schemas["ModelDownloadErrorResponse"]["properties"]["error"]["properties"]["code"]["enum"],
+        serde_json::json!([
+            "invalid_download_request",
+            "download_storage_failed",
+            "download_failed",
+            "download_service_unavailable",
+            "invalid_download_task_id",
+            "download_task_not_found",
+            "download_task_not_cancellable"
+        ])
+    );
+
+    for status in ["400", "500", "502", "503"] {
         assert_eq!(
-            operation["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+            post["responses"][status]["content"]["application/json"]["schema"]["$ref"],
             "#/components/schemas/ModelDownloadErrorResponse"
         );
     }
+    assert_eq!(
+        get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DownloadModelResponse"
+    );
+    for status in ["400", "404", "500"] {
+        assert_eq!(
+            get["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ModelDownloadErrorResponse"
+        );
+    }
+    assert_eq!(
+        delete["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DownloadModelResponse"
+    );
+    for status in ["400", "404", "409", "500"] {
+        assert_eq!(
+            delete["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ModelDownloadErrorResponse"
+        );
+    }
+}
+
+#[test]
+fn deployment_task_schema_exposes_the_exact_artifact_checksum() {
+    let value = serde_json::to_value(generate_openapi_spec()).expect("OpenAPI 应可序列化");
+    let schema = &value["components"]["schemas"]["AutoDeploymentData"];
+
+    assert!(schema["required"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == "checksum")));
+    assert_eq!(
+        schema["properties"]["checksum"]["pattern"],
+        "^sha256:[0-9a-f]{64}$"
+    );
 }

@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "provider": "gitee",
+  "repository": "songyi777/llama-cpp",
+  "commit": "51d01f6e526bc6d45b9d252b1d2d487efb6625d8",
+  "version": "b12757",
+  "release_url_template": "https://gitee.com/songyi777/llama-cpp/releases/download/{version}/{filename}",
+  "archive_limits": {
+    "max_path_bytes": 4096,
+    "max_entries": 100000,
+    "max_file_bytes": 2147483648,
+    "max_unpacked_bytes": 4294967296
+  },
+  "targets": {
+    "x86_64-pc-windows-msvc": {
+      "supported_backends": ["cpu"],
+      "package": {
+        "package_kind": "cpu",
+        "filename": "llama-b12757-bin-win-cpu-x64.zip",
+        "archive_format": "zip",
+        "size_bytes": 25262139,
+        "sha256": "5482ac02398d674107b56b3b201485b15c9ee60c3b996f864c04f5367ece0c8d",
+        "server_relative_path": "llama-server.exe",
+        "dependencies": [],
+        "license_components": ["llama.cpp", "libomp140.x86_64.dll"]
+      }
+    },
+    "aarch64-apple-darwin": {
+      "supported_backends": ["cpu", "metal"],
+      "package": {
+        "package_kind": "native",
+        "filename": "llama-b12757-bin-macos-arm64.tar.gz",
+        "archive_format": "tar.gz",
+        "size_bytes": 16862081,
+        "sha256": "873b413c5d4a336ae623bedde8f755a3ed81b18bc6ae4b01f5a0f6fcea63754c",
+        "server_relative_path": "llama-b12757/llama-server",
+        "dependencies": [],
+        "license_components": ["llama.cpp"]
+      }
+    },
+    "x86_64-apple-darwin": {
+      "supported_backends": ["cpu", "metal"],
+      "package": {
+        "package_kind": "native",
+        "filename": "llama-b12757-bin-macos-x64.tar.gz",
+        "archive_format": "tar.gz",
+        "size_bytes": 12591660,
+        "sha256": "f330d7bf9baff5cc401c06524618f9eaf8962439dcb9e11fa638f8e3b0bee14b",
+        "server_relative_path": "llama-b12757/llama-server",
+        "dependencies": [],
+        "license_components": ["llama.cpp"]
+      }
+    },
+    "x86_64-unknown-linux-gnu": {
+      "supported_backends": ["cpu"],
+      "package": {
+        "package_kind": "cpu",
+        "filename": "llama-b12757-bin-ubuntu-x64.tar.gz",
+        "archive_format": "tar.gz",
+        "size_bytes": 23425964,
+        "sha256": "99e34cc6a39f3afda735d43d76d15d6ead2297406cc9c0cf421b771fd3a1a84a",
+        "server_relative_path": "llama-b12757/llama-server",
+        "dependencies": [],
+        "license_components": ["llama.cpp"]
+      }
+    }
+  }
+}

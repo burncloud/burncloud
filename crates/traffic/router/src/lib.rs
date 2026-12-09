@@ -1892,6 +1892,7 @@ async fn proxy_handler(
         headers,
         body_bytes,
         &path,
+        &request_id,
         &user_id,
         &user_group,
         order_type_str.as_deref(),
@@ -2242,6 +2243,7 @@ async fn proxy_logic(
     _headers: HeaderMap,
     body_bytes: axum::body::Bytes,
     path: &str,
+    request_id: &str,
     user_id: &str,
     user_group: &str,
     order_type_str: Option<&str>,
@@ -2573,12 +2575,22 @@ async fn proxy_logic(
         };
     }
 
-    // Preflight billing check: reject requests for models with no price configured.
-    // In strict mode (default), returns 400 to prevent unbilled usage.
-    // In non-strict mode, only warns and allows the request through.
+    // 本地纯路由没有第三方上游成本；缺报价时仅放行完全由受管本地挂载组成的候选集。
+    // 只要候选中含外部供给，仍执行严格计费门禁，避免把缺价请求转发给付费上游。
+    let local_only_candidates = !local_candidates.is_empty()
+        && candidates.iter().all(|candidate| {
+            candidate
+                .id
+                .parse::<i32>()
+                .ok()
+                .is_some_and(|id| local_candidates.contains(&id))
+        });
+
+    // In strict mode (default), reject unpriced external requests. A local-only
+    // route is allowed because BurnCloud does not incur a provider charge there.
     if let Some(model) = model_name {
         if let Err(e) = state.cost_calculator.preflight(model, None).await {
-            if state.billing_strict {
+            if state.billing_strict && !local_only_candidates {
                 tracing::warn!(model = %model, "Preflight billing check failed — rejecting request: {e}");
                 state
                     .billing_preflight_rejected_count
@@ -2603,6 +2615,8 @@ async fn proxy_logic(
                     error_type: Some("router_reject".to_string()),
                     request_log_data: None,
                 };
+            } else if local_only_candidates {
+                tracing::info!(model = %model, "Allowing unpriced local-only inference; no provider charge applies");
             } else {
                 tracing::warn!(model = %model, "Preflight billing check failed — non-strict mode, allowing request: {e}");
             }
@@ -2655,6 +2669,7 @@ async fn proxy_logic(
             match plan.pick(
                 candidates.iter().filter_map(|u| u.id.parse().ok()),
                 &state.channel_state_tracker,
+                Some(request_id),
                 |id| state.circuit_breaker.is_available(&id.to_string()),
             ) {
                 Ok(id) => candidates
@@ -4813,7 +4828,19 @@ async fn proxy_logic(
     if let Some(error) = selection_error
         .filter(|_| !upstream_attempted && !local_client_failed && shaper_ctx.rejected_count == 0)
     {
-        let body = serde_json::json!({"error": {"message": "No eligible candidate for scheduler policy", "type": "service_unavailable", "code": error.code(), "rejected_by": error.rejected_by()}});
+        let local_busy = error == scheduler::SelectionError::Unavailable
+            && model_name.is_some_and(|model| local.model_saturated(model));
+        let message = if local_busy {
+            "本地模型当前繁忙，请稍后重试"
+        } else {
+            "No eligible candidate for scheduler policy"
+        };
+        let code = if local_busy {
+            "local_model_busy"
+        } else {
+            error.code()
+        };
+        let body = serde_json::json!({"error": {"message": message, "type": "service_unavailable", "code": code, "rejected_by": error.rejected_by()}});
         let mut response = build_response_with_header(
             StatusCode::SERVICE_UNAVAILABLE,
             "content-type",
@@ -4843,13 +4870,23 @@ async fn proxy_logic(
 
     // 只把尚未发送过的本机准入耗尽归因于 scheduler；纯 shaper 和真实上游失败保持原分支。
     if local_rejected && !upstream_attempted && !local_client_failed {
+        let local_busy = model_name.is_some_and(|model| local.model_saturated(model));
+        let message = if local_busy {
+            "本地模型当前繁忙，请稍后重试"
+        } else {
+            "No local attachment passed lifecycle admission"
+        };
+        let code = if local_busy {
+            "local_model_busy"
+        } else {
+            "no_available_channels"
+        };
+        let body = serde_json::json!({"error":{"message":message,"type":"service_unavailable","code":code,"rejected_by":"scheduler"}});
         let mut response = build_response_with_header(
             StatusCode::SERVICE_UNAVAILABLE,
             "content-type",
             "application/json",
-            Body::from(
-                r#"{"error":{"message":"No local attachment passed lifecycle admission","type":"service_unavailable","code":"no_available_channels","rejected_by":"scheduler"}}"#,
-            ),
+            Body::from(body.to_string()),
         );
         response
             .headers_mut()

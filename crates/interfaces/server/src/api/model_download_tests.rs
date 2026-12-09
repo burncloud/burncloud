@@ -336,3 +336,59 @@ async fn repeated_requests_claim_only_one_verifier() {
         DownloadTaskState::Verifying
     );
 }
+
+#[tokio::test]
+async fn cancelling_an_already_cancelled_task_returns_idempotent_decision() {
+    let registry = Arc::new(Mutex::new(HashMap::new()));
+    let identity = validate_request(request(
+        DownloadSource::ModelScope,
+        "org/repo",
+        "master",
+        "model.gguf",
+        "https://modelscope.cn/models/org/repo/resolve/master/model.gguf",
+        CHECKSUM,
+    ))
+    .expect("有效身份");
+    registry.lock().await.insert(
+        1,
+        NodeTaskState {
+            identity,
+            status: DownloadTaskState::Cancelled,
+            error: None,
+            final_path: None,
+            actual_sha256: None,
+            cancel_requested: false,
+        },
+    );
+
+    let decision = request_task_cancellation(&registry, 1)
+        .await
+        .expect("已取消任务重复请求应幂等成功");
+
+    assert!(matches!(decision, CancellationDecision::AlreadyCancelled));
+    let tasks = registry.lock().await;
+    let task = tasks.get(&1).expect("已登记任务");
+    assert_eq!(task.status, DownloadTaskState::Cancelled);
+    assert!(!task.cancel_requested);
+}
+
+#[test]
+fn native_transfer_errors_use_the_existing_redacted_download_error() {
+    let request = reqwest::Client::new()
+        .get("https://example.invalid/model.gguf?signature=secret")
+        .header("Range", "invalid\nvalue")
+        .build();
+    let Err(error) = request else {
+        panic!("测试应生成包含下载地址的请求构造错误");
+    };
+    let download_errors = [
+        DownloadError::from(error),
+        DownloadError::from(std::io::Error::other("包含敏感本地路径")),
+        DownloadError::Executor(Box::new(std::io::Error::other("执行器退出"))),
+    ];
+    for error in download_errors {
+        let task_error = task_error_from_download(&error);
+        assert_eq!(task_error.code, "download_failed");
+        assert_eq!(task_error.message, "模型文件下载失败");
+    }
+}

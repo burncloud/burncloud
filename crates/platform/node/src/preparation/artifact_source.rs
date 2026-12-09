@@ -29,8 +29,8 @@ impl ArtifactSource {
     /// # 注意
     ///
     /// 只接受 `http` 和 `https`，且主机名必须精确匹配受支持的来源列表。
-    pub fn parse(value: impl AsRef<str>) -> Result<Self, ArtifactSourceError> {
-        let value = value.as_ref().trim();
+    pub fn parse(value: &str) -> Result<Self, ArtifactSourceError> {
+        let value = value.trim();
         if value.is_empty() {
             return Err(ArtifactSourceError::Empty);
         }

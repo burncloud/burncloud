@@ -1,49 +1,518 @@
 use async_trait::async_trait;
+use burncloud_download::{download_runtime_archive, RuntimeDownloadProgress};
 use burncloud_node_runtime::{
     ModelUrlRuntimeAdapter, PreparedArtifact, PreparedRuntime, ProcessPlan, ProcessSpec,
     ReadinessTarget, RuntimeAdapter, RuntimeAdapterError, RuntimePrepareError, RuntimePreparer,
     RuntimeRequest,
 };
 use reqwest::Url;
-use std::{io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    ffi::OsStr,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 use tempfile::NamedTempFile;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+mod archive;
+mod cache;
+mod manifest;
+mod probe;
+
+use archive::{extract_runtime_archive, RuntimeArchiveError, RuntimeArchiveLimits};
+use cache::{
+    acquire_runtime_install_lock, check_cached_runtime, commit_runtime_staging,
+    create_runtime_staging, quarantine_cached_runtime, read_runtime_cache_root,
+    runtime_download_paths, RuntimeCacheError, RuntimeCacheKey, RuntimeCacheSpec,
+    RuntimeInstallLockError, RuntimeInstallPhase, RuntimeInstallProgress, RuntimeInstallRegistry,
+    RuntimeInstallStatus,
+};
+use manifest::{resolve_runtime_entry, ResolvedRuntimeEntry, RuntimeManifestError};
+use probe::{
+    probe_runtime, PreparedRuntimeCandidate, RequestedBackend, RuntimeProbeEntry, RuntimeProbeError,
+};
+
+static RUNTIME_INSTALLS: OnceLock<RuntimeInstallRegistry> = OnceLock::new();
+
+const DEFAULT_NODE_MODEL_SLOTS: u32 = 3;
 
 #[derive(Debug, Default)]
 pub(crate) struct LlamaCppRuntimePreparer;
 
 #[async_trait]
 impl RuntimePreparer for LlamaCppRuntimePreparer {
+    fn supported_runtimes(&self) -> Vec<String> {
+        vec!["llama.cpp".to_string()]
+    }
+
     async fn prepare(
         &self,
         request: RuntimeRequest,
     ) -> Result<PreparedRuntime, RuntimePrepareError> {
-        // 先限制运行时类型，避免误把其他可执行程序按 llama.cpp 参数启动。
-        if request.runtime != "llama.cpp" {
-            return Err(RuntimePrepareError::PrepareFailed(format!(
-                "unsupported local runtime '{}'",
-                request.runtime
-            )));
+        // 先从固定清单校验运行时身份和本机平台，再允许任何本地文件或网络操作。
+        let entry = resolve_runtime_entry(&request, RequestedBackend::Auto)
+            .map_err(PreparationFailure::from_manifest)
+            .map_err(PreparationFailure::into_runtime_error)?;
+        if let Some(executable) = explicit_runtime_executable(
+            std::env::var_os("BURNCLOUD_LLAMA_SERVER").map(PathBuf::from),
+        )
+        .map_err(PreparationFailure::into_runtime_error)?
+        {
+            return prepare_explicit_runtime(&executable, &entry)
+                .await
+                .map_err(PreparationFailure::into_runtime_error);
         }
 
-        // 由部署环境显式指定二进制，避免从 PATH 中静默选择到不同版本。
-        let executable = std::env::var_os("BURNCLOUD_LLAMA_SERVER")
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                RuntimePrepareError::PrepareFailed(
-                    "BURNCLOUD_LLAMA_SERVER must point to llama-server".to_string(),
+        let cache_root = runtime_cache_root().map_err(PreparationFailure::into_runtime_error)?;
+        let (key, spec) =
+            runtime_cache_identity(&entry).map_err(PreparationFailure::into_runtime_error)?;
+        let registry = RUNTIME_INSTALLS
+            .get_or_init(RuntimeInstallRegistry::default)
+            .clone();
+        let install_root = cache_root.clone();
+        let install_entry = entry.clone();
+        let install_spec = spec.clone();
+        let mut subscription = registry
+            .subscribe_or_start(
+                key.clone(),
+                move |job_key, cancellation, progress| async move {
+                    prepare_managed_runtime(
+                        &install_root,
+                        &job_key,
+                        &install_spec,
+                        &install_entry,
+                        cancellation,
+                        progress,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                },
+            )
+            .await;
+
+        let status = subscription.wait().await;
+        match status {
+            RuntimeInstallStatus::Ready(installed) => {
+                let expected = key.cache_directory(&cache_root);
+                if installed != expected {
+                    return Err(PreparationFailure::new(
+                        "runtime_cache_invalid",
+                        "运行时共享作业返回了不匹配的缓存身份",
+                    )
+                    .into_runtime_error());
+                }
+                check_cached_runtime(&cache_root, &spec)
+                    .map_err(PreparationFailure::from_cache)
+                    .map_err(PreparationFailure::into_runtime_error)?
+                    .ok_or_else(|| {
+                        PreparationFailure::new(
+                            "runtime_cache_invalid",
+                            "运行时缓存提交后未能通过完整性检查",
+                        )
+                        .into_runtime_error()
+                    })
+            }
+            RuntimeInstallStatus::Failed(message) => {
+                Err(RuntimePrepareError::PrepareFailed(message))
+            }
+            RuntimeInstallStatus::Cancelled => {
+                Err(PreparationFailure::new("cancelled", "运行时准备已取消").into_runtime_error())
+            }
+            RuntimeInstallStatus::Interrupted => Err(PreparationFailure::new(
+                "runtime_install_interrupted",
+                "运行时共享准备作业已中断",
+            )
+            .into_runtime_error()),
+            RuntimeInstallStatus::Queued | RuntimeInstallStatus::Installing => {
+                Err(PreparationFailure::new(
+                    "runtime_install_interrupted",
+                    "运行时共享准备作业未进入终态",
                 )
-            })?;
-        // 仅检查目标存在为普通文件；实际启动权限和可执行格式由进程启动阶段报告。
-        if !executable.is_file() {
-            return Err(RuntimePrepareError::PrepareFailed(format!(
-                "llama-server executable does not exist: {}",
-                executable.display()
-            )));
+                .into_runtime_error())
+            }
         }
+    }
+}
 
-        Ok(PreparedRuntime {
-            executable: executable.to_string_lossy().into_owned(),
-        })
+#[derive(Debug)]
+struct PreparationFailure {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl PreparationFailure {
+    fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+
+    fn from_manifest(error: RuntimeManifestError) -> Self {
+        Self::new(error.code(), error.message())
+    }
+
+    fn from_cache(error: RuntimeCacheError) -> Self {
+        match error {
+            RuntimeCacheError::ConfigurationInvalid(_) => {
+                Self::new("runtime_configuration_invalid", "运行时缓存配置无效")
+            }
+            RuntimeCacheError::CacheInvalid(_) => {
+                Self::new("runtime_cache_invalid", "运行时缓存不可用")
+            }
+        }
+    }
+
+    fn from_lock(error: RuntimeInstallLockError) -> Self {
+        match error {
+            RuntimeInstallLockError::Cancelled => Self::new("cancelled", "运行时准备已取消"),
+            RuntimeInstallLockError::CacheInvalid(_) => {
+                Self::new("runtime_cache_invalid", "无法取得运行时缓存安装锁")
+            }
+        }
+    }
+
+    fn from_download(error: burncloud_download::RuntimeDownloadError) -> Self {
+        let code = error.code();
+        let message = match code {
+            "runtime_source_unavailable" => "固定 Gitee 运行时资源不可用",
+            "runtime_checksum_mismatch" => "运行时归档 SHA-256 校验失败",
+            "runtime_size_mismatch" => "运行时归档长度校验失败",
+            "runtime_manifest_invalid" => "固定运行时归档身份无效",
+            "cancelled" => "运行时准备已取消",
+            _ => "运行时归档下载失败",
+        };
+        Self::new(code, message)
+    }
+
+    fn from_archive(error: RuntimeArchiveError) -> Self {
+        let code = error.code();
+        let message = match code {
+            "cancelled" => "运行时准备已取消",
+            "runtime_archive_invalid" => "运行时归档不满足安全解压要求",
+            _ => "运行时归档处理失败",
+        };
+        Self::new(code, message)
+    }
+
+    fn from_probe(error: RuntimeProbeError) -> Self {
+        match error {
+            RuntimeProbeError::InvalidArchive => {
+                Self::new("runtime_archive_invalid", "运行时服务端路径无效")
+            }
+            RuntimeProbeError::Failed => {
+                Self::new("runtime_probe_failed", "llama-server 运行时探测失败")
+            }
+            RuntimeProbeError::DeviceUnavailable => {
+                Self::new("runtime_device_unavailable", "请求的 Metal 设备不可用")
+            }
+            RuntimeProbeError::UnsupportedBackend => {
+                Self::new("unsupported_backend", "当前来源不支持请求的运行时 backend")
+            }
+            RuntimeProbeError::UnsupportedPlatform => Self::new(
+                "unsupported_platform",
+                "当前平台没有受支持的 llama.cpp 运行时",
+            ),
+            RuntimeProbeError::Cancelled => Self::new("cancelled", "运行时准备已取消"),
+        }
+    }
+
+    fn into_runtime_error(self) -> RuntimePrepareError {
+        RuntimePrepareError::PrepareFailed(format!("{}: {}", self.code, self.message))
+    }
+}
+
+impl std::fmt::Display for PreparationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+fn explicit_runtime_executable(
+    configured: Option<PathBuf>,
+) -> Result<Option<PathBuf>, PreparationFailure> {
+    let Some(executable) = configured else {
+        return Ok(None);
+    };
+    if !executable.is_absolute() {
+        return Err(PreparationFailure::new(
+            "runtime_configuration_invalid",
+            "BURNCLOUD_LLAMA_SERVER 必须是绝对路径",
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(&executable).map_err(|_| {
+        PreparationFailure::new(
+            "runtime_configuration_invalid",
+            "BURNCLOUD_LLAMA_SERVER 指定的文件不可用",
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(PreparationFailure::new(
+            "runtime_configuration_invalid",
+            "BURNCLOUD_LLAMA_SERVER 必须指向普通文件",
+        ));
+    }
+    Ok(Some(executable))
+}
+
+async fn prepare_explicit_runtime(
+    executable: &Path,
+    entry: &ResolvedRuntimeEntry,
+) -> Result<PreparedRuntime, PreparationFailure> {
+    let parent = executable.parent().ok_or_else(|| {
+        PreparationFailure::new(
+            "runtime_configuration_invalid",
+            "BURNCLOUD_LLAMA_SERVER 缺少父目录",
+        )
+    })?;
+    let filename = executable
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            PreparationFailure::new(
+                "runtime_configuration_invalid",
+                "BURNCLOUD_LLAMA_SERVER 文件名无效",
+            )
+        })?;
+    let probe_entry = RuntimeProbeEntry {
+        target: entry.target.clone(),
+        server_relative_path: filename.to_string(),
+    };
+    let candidate = probe_runtime(
+        parent,
+        &probe_entry,
+        RequestedBackend::Auto,
+        &CancellationToken::new(),
+    )
+    .await
+    .map_err(|error| match error {
+        RuntimeProbeError::DeviceUnavailable => PreparationFailure::from_probe(error),
+        RuntimeProbeError::Cancelled => PreparationFailure::from_probe(error),
+        RuntimeProbeError::UnsupportedBackend | RuntimeProbeError::UnsupportedPlatform => {
+            PreparationFailure::from_probe(error)
+        }
+        RuntimeProbeError::InvalidArchive | RuntimeProbeError::Failed => PreparationFailure::new(
+            "runtime_configuration_invalid",
+            "BURNCLOUD_LLAMA_SERVER 未通过 llama-server 身份与依赖探测",
+        ),
+    })?;
+    Ok(prepared_runtime(candidate))
+}
+
+fn runtime_cache_root() -> Result<PathBuf, PreparationFailure> {
+    let executable = std::env::current_exe().map_err(|_| {
+        PreparationFailure::new("runtime_cache_invalid", "无法定位 BurnCloud 安装目录")
+    })?;
+    let installation_root = executable.parent().ok_or_else(|| {
+        PreparationFailure::new("runtime_cache_invalid", "无法确定 BurnCloud 安装目录")
+    })?;
+    let project_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| {
+            PreparationFailure::new("runtime_cache_invalid", "无法确定 BurnCloud 项目目录")
+        })?;
+    let target_dir = project_root.join("target");
+    let override_value = std::env::var_os("BURNCLOUD_RUNTIME_CACHE_DIR");
+    read_runtime_cache_root(installation_root, &target_dir, override_value.as_deref())
+        .map_err(PreparationFailure::from_cache)
+}
+
+fn runtime_cache_identity(
+    entry: &ResolvedRuntimeEntry,
+) -> Result<(RuntimeCacheKey, RuntimeCacheSpec), PreparationFailure> {
+    let key = RuntimeCacheKey::new(
+        entry.version.clone(),
+        entry.target.clone(),
+        entry.package_kind.clone(),
+        entry.archive.sha256(),
+    )
+    .map_err(PreparationFailure::from_cache)?;
+    let spec = RuntimeCacheSpec::new(
+        key.clone(),
+        entry.archive.filename(),
+        entry.archive.size_bytes(),
+        entry.server_relative_path.clone(),
+    )
+    .map_err(PreparationFailure::from_cache)?;
+    Ok((key, spec))
+}
+
+async fn prepare_managed_runtime(
+    cache_root: &Path,
+    key: &RuntimeCacheKey,
+    spec: &RuntimeCacheSpec,
+    entry: &ResolvedRuntimeEntry,
+    cancellation_updates: watch::Receiver<bool>,
+    reporter: cache::RuntimeInstallProgressReporter,
+) -> Result<PathBuf, PreparationFailure> {
+    let cancellation = CancellationToken::new();
+    let bridge_token = cancellation.clone();
+    let mut bridge_updates = cancellation_updates.clone();
+    let bridge = tokio::spawn(async move {
+        loop {
+            if *bridge_updates.borrow() {
+                bridge_token.cancel();
+                break;
+            }
+            if bridge_updates.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    let result = prepare_managed_runtime_inner(
+        cache_root,
+        key,
+        spec,
+        entry,
+        &cancellation,
+        cancellation_updates,
+        reporter,
+    )
+    .await;
+    bridge.abort();
+    result
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "安装流程需要显式携带缓存身份、可信清单和共享取消/进度句柄"
+)]
+async fn prepare_managed_runtime_inner(
+    cache_root: &Path,
+    key: &RuntimeCacheKey,
+    spec: &RuntimeCacheSpec,
+    entry: &ResolvedRuntimeEntry,
+    cancellation: &CancellationToken,
+    cancellation_updates: watch::Receiver<bool>,
+    reporter: cache::RuntimeInstallProgressReporter,
+) -> Result<PathBuf, PreparationFailure> {
+    // 同一摘要的缓存读写和损坏隔离由跨进程锁串行化，锁内再次检查避免重复安装。
+    let _install_lock = acquire_runtime_install_lock(cache_root, key, cancellation_updates.clone())
+        .await
+        .map_err(PreparationFailure::from_lock)?;
+    if check_cached_runtime(cache_root, spec)
+        .map_err(PreparationFailure::from_cache)?
+        .is_some()
+    {
+        let extracted = key.cache_directory(cache_root).join("extracted");
+        match probe_runtime(
+            &extracted,
+            &entry.probe_entry(),
+            entry.requested_backend,
+            cancellation,
+        )
+        .await
+        {
+            Ok(_) => return Ok(key.cache_directory(cache_root)),
+            Err(error @ RuntimeProbeError::DeviceUnavailable)
+            | Err(error @ RuntimeProbeError::UnsupportedBackend)
+            | Err(error @ RuntimeProbeError::UnsupportedPlatform)
+            | Err(error @ RuntimeProbeError::Cancelled) => {
+                return Err(PreparationFailure::from_probe(error));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "已通过安装锁隔离未通过探测的运行时缓存"
+                );
+                quarantine_cached_runtime(cache_root, spec)
+                    .map_err(PreparationFailure::from_cache)?;
+            }
+        }
+    }
+    if cancellation.is_cancelled() || *cancellation_updates.borrow() {
+        return Err(PreparationFailure::new("cancelled", "运行时准备已取消"));
+    }
+
+    let download_paths = runtime_download_paths(cache_root, key, entry.archive.filename())
+        .map_err(PreparationFailure::from_cache)?;
+    let download_dir = download_paths
+        .partial_archive
+        .parent()
+        .ok_or_else(|| PreparationFailure::new("runtime_cache_invalid", "运行时下载目录无效"))?;
+    let (download_progress, progress_receiver) = watch::channel(RuntimeDownloadProgress::default());
+    let progress_reporter = reporter.clone();
+    let progress_task = tokio::spawn(forward_download_progress(
+        progress_receiver,
+        progress_reporter,
+    ));
+    let download_result = download_runtime_archive(
+        &entry.archive,
+        download_dir,
+        &download_progress,
+        cancellation,
+    )
+    .await;
+    drop(download_progress);
+    progress_task.await.map_err(|_| {
+        PreparationFailure::new("runtime_download_failed", "运行时下载进度作业异常终止")
+    })?;
+    let verified = download_result.map_err(PreparationFailure::from_download)?;
+
+    if cancellation.is_cancelled() || *cancellation_updates.borrow() {
+        return Err(PreparationFailure::new("cancelled", "运行时准备已取消"));
+    }
+    let staging = create_runtime_staging(cache_root, &Uuid::new_v4().to_string())
+        .map_err(PreparationFailure::from_cache)?;
+    let staged_archive = staging
+        .path()
+        .join("archive")
+        .join(entry.archive.filename());
+    tokio::fs::copy(verified.path(), &staged_archive)
+        .await
+        .map_err(|_| {
+            PreparationFailure::new("runtime_cache_invalid", "无法保存已校验的运行时归档")
+        })?;
+
+    let limits = RuntimeArchiveLimits::from_manifest(
+        entry.max_path_bytes,
+        entry.max_entries,
+        entry.max_file_bytes,
+        entry.max_unpacked_bytes,
+    )
+    .map_err(PreparationFailure::from_archive)?;
+    let extracted_root = extract_runtime_archive(
+        &verified,
+        &entry.target,
+        &entry.server_relative_path,
+        staging.path(),
+        &limits,
+        cancellation_updates.clone(),
+    )
+    .await
+    .map_err(PreparationFailure::from_archive)?;
+    probe_runtime(
+        &extracted_root,
+        &entry.probe_entry(),
+        entry.requested_backend,
+        cancellation,
+    )
+    .await
+    .map_err(PreparationFailure::from_probe)?;
+    if cancellation.is_cancelled() || *cancellation_updates.borrow() {
+        return Err(PreparationFailure::new("cancelled", "运行时准备已取消"));
+    }
+    commit_runtime_staging(&staging, spec).map_err(PreparationFailure::from_cache)
+}
+
+async fn forward_download_progress(
+    mut receiver: watch::Receiver<RuntimeDownloadProgress>,
+    reporter: cache::RuntimeInstallProgressReporter,
+) {
+    while receiver.changed().await.is_ok() {
+        let progress = *receiver.borrow_and_update();
+        reporter.publish(RuntimeInstallProgress {
+            phase: RuntimeInstallPhase::Downloading,
+            bytes_received: progress.completed_bytes,
+            total_bytes: Some(progress.total_bytes),
+        });
+    }
+}
+
+fn prepared_runtime(candidate: PreparedRuntimeCandidate) -> PreparedRuntime {
+    PreparedRuntime {
+        executable: candidate.executable.to_string_lossy().into_owned(),
     }
 }
 
@@ -199,7 +668,7 @@ impl ModelUrlRuntimeAdapter for LlamaCppRuntimeAdapter {
 fn configured_node_slots() -> Result<u32, RuntimeAdapterError> {
     match std::env::var("BURNCLOUD_NODE_MODEL_SLOTS") {
         Ok(raw) => parse_node_slots(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_NODE_MODEL_SLOTS),
         Err(error) => Err(RuntimeAdapterError::PlanFailed(format!(
             "failed to read BURNCLOUD_NODE_MODEL_SLOTS: {error}"
         ))),

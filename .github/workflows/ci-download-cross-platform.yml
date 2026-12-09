@@ -1,0 +1,101 @@
+name: CI / Download Cross-platform
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: download-cross-platform-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  download-node:
+    name: Download and Node (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      BUILD_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo downloads and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: download-node-${{ matrix.target }}
+
+      - name: Prepare OpenSSL dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Prepare OpenSSL dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3 pkg-config
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Remove stale download build artifacts
+        run: cargo clean -p burncloud-download
+
+      - name: Build application and matching EDL
+        run: cargo build --release --bin burncloud
+
+      - name: Verify Unix application target
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test "$host" = "$BUILD_TARGET"
+          test -f "$CARGO_TARGET_DIR/release/burncloud"
+
+      - name: Verify Windows application target
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rustHost = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
+          if ($rustHost -ne $env:BUILD_TARGET) {
+            throw "Rust host target '$rustHost' does not match '$env:BUILD_TARGET'."
+          }
+          if (-not (Test-Path "$env:CARGO_TARGET_DIR\release\burncloud.exe" -PathType Leaf)) {
+            throw "The Windows application executable was not built."
+          }
+
+      - name: Test download manager and task persistence
+        run: cargo test -p burncloud-download
+
+      - name: Test Node preparation primitives
+        run: cargo test -p burncloud-node-runtime --lib -- --skip downloads_a_supported_artifact_into_models --skip prepares_a_correctly_verified_artifact_once --skip retries_once_and_returns_a_failed_empty_receipt_on_digest_mismatch --skip manager_references_are_reused_and_released_in_order
+
+      - name: Test Node download manager lifecycle
+        run: cargo test -p burncloud-node-runtime --lib -- --include-ignored --exact preparation::artifact_preparer::lifecycle_tests::manager_references_are_reused_and_released_in_order

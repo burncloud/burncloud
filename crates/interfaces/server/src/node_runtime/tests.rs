@@ -3,12 +3,12 @@
     reason = "测试使用临时工件并通过断言呈现计划错误。"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use burncloud_node_runtime::{
     deployment::{DeploymentEventPublisher, DeploymentService, HttpProbe, LocalProcessManager},
     ArtifactVerificationStatus, HealthProbe, NodeState, PreparedArtifact, PreparedRuntime,
-    ProcessManager, ReadinessProbe, RuntimeAdapter,
+    ProcessManager, ReadinessProbe, RuntimeAdapter, RuntimePreparer, RuntimeRequest,
 };
 use serde_json::json;
 use std::{
@@ -17,9 +17,111 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
-use tokio::time::sleep;
+use tokio::{process::Command, time::sleep};
 
 use super::LlamaCppRuntimeAdapter;
+
+static NODE_SLOT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct NodeSlotEnv(Option<std::ffi::OsString>);
+
+impl NodeSlotEnv {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var_os("BURNCLOUD_NODE_MODEL_SLOTS");
+        if let Some(value) = value {
+            std::env::set_var("BURNCLOUD_NODE_MODEL_SLOTS", value);
+        } else {
+            std::env::remove_var("BURNCLOUD_NODE_MODEL_SLOTS");
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for NodeSlotEnv {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            std::env::set_var("BURNCLOUD_NODE_MODEL_SLOTS", previous);
+        } else {
+            std::env::remove_var("BURNCLOUD_NODE_MODEL_SLOTS");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要真实 Gitee Release 网络和独立运行时缓存目录"]
+async fn live_gitee_runtime_preparer_downloads_extracts_probes_and_commits_cache() {
+    let preparer = super::LlamaCppRuntimePreparer;
+    let prepared = preparer
+        .prepare(RuntimeRequest {
+            runtime: "llama.cpp".to_string(),
+            version: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("Gitee 运行时准备失败: {error}"));
+    let executable = PathBuf::from(&prepared.executable);
+    assert!(executable.is_file(), "运行时可执行文件应存在");
+
+    let version = Command::new(&executable)
+        .arg("--version")
+        .output()
+        .await
+        .unwrap_or_else(|error| panic!("llama-server --version 启动失败: {error}"));
+    assert!(version.status.success(), "llama-server --version 应成功");
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&version.stdout),
+        String::from_utf8_lossy(&version.stderr)
+    );
+    assert!(output.contains("12757"), "运行时版本输出不匹配: {output}");
+    let cached = preparer
+        .prepare(RuntimeRequest {
+            runtime: "llama.cpp".to_string(),
+            version: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("复用已安装 Gitee 运行时失败: {error}"));
+    assert_eq!(cached.executable, prepared.executable);
+    println!("runtime_cache_reuse=verified");
+    println!("runtime_executable={}", executable.display());
+    println!("runtime_version={}", output.trim());
+}
+#[test]
+fn runtime_preparer_advertises_the_supported_llama_cpp_runtime() {
+    let preparer = super::LlamaCppRuntimePreparer;
+
+    assert_eq!(preparer.supported_runtimes(), vec!["llama.cpp"]);
+}
+
+#[test]
+fn explicit_runtime_path_accepts_only_absolute_regular_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("custom-llama-server");
+    fs::write(&executable, b"runtime").unwrap();
+
+    let resolved = super::explicit_runtime_executable(Some(executable.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved, executable);
+
+    let relative =
+        super::explicit_runtime_executable(Some(PathBuf::from("llama-server"))).unwrap_err();
+    assert_eq!(relative.code, "runtime_configuration_invalid");
+}
+
+#[test]
+fn invalid_explicit_runtime_path_fails_closed_instead_of_falling_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing-llama-server");
+
+    let error = super::explicit_runtime_executable(Some(missing)).unwrap_err();
+
+    assert_eq!(error.code, "runtime_configuration_invalid");
+}
+
+#[test]
+fn absent_explicit_runtime_path_allows_managed_cache_resolution() {
+    assert!(super::explicit_runtime_executable(None).unwrap().is_none());
+}
 
 #[tokio::test]
 #[ignore = "需要本机 llama-server 与 GGUF 模型"]
@@ -35,6 +137,7 @@ async fn llama_runtime_adapter_plans_verified_local_artifact() {
     };
     let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
 
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
     let plan = adapter.plan(&runtime, &artifact).await.unwrap();
     let port = plan.process.args[5].parse::<u16>().unwrap();
 
@@ -67,6 +170,74 @@ fn node_slot_configuration_accepts_only_positive_decimal_values() {
     }
     assert_eq!(super::parse_node_slots("1").unwrap(), 1);
     assert_eq!(super::parse_node_slots("4294967295").unwrap(), u32::MAX);
+    assert_eq!(super::DEFAULT_NODE_MODEL_SLOTS, 3);
+}
+
+#[tokio::test]
+async fn llama_runtime_artifact_plan_uses_three_parallel_slots_by_default() {
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(None);
+    let model_file = tempfile::NamedTempFile::new().unwrap();
+    let model_path = model_file.path().canonicalize().unwrap();
+    let artifact =
+        PreparedArtifact::new(&model_path, ArtifactVerificationStatus::Verified).unwrap();
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
+
+    let plan = adapter.plan(&runtime, &artifact).await.unwrap();
+
+    assert_eq!(plan.process.args[8], "--parallel");
+    assert_eq!(plan.process.args[9], "3");
+}
+
+#[tokio::test]
+async fn llama_runtime_model_url_plan_uses_three_parallel_slots_by_default() {
+    use burncloud_node_runtime::ModelUrlRuntimeAdapter;
+
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(None);
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("remote-model".to_string());
+    let plan = adapter
+        .plan_model_url(&runtime, "https://example.invalid/model.gguf")
+        .await
+        .unwrap();
+    let parallel_index = plan
+        .process
+        .args
+        .iter()
+        .position(|argument| argument == "--parallel")
+        .unwrap();
+
+    assert_eq!(plan.process.args[parallel_index + 1], "3");
+}
+
+#[tokio::test]
+async fn llama_runtime_model_url_plan_honors_slot_override() {
+    use burncloud_node_runtime::ModelUrlRuntimeAdapter;
+
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(Some("2"));
+    let runtime = PreparedRuntime {
+        executable: "llama-server".to_string(),
+    };
+    let adapter = LlamaCppRuntimeAdapter::new("remote-model".to_string());
+    let plan = adapter
+        .plan_model_url(&runtime, "https://example.invalid/model.gguf")
+        .await
+        .unwrap();
+    let parallel_index = plan
+        .process
+        .args
+        .iter()
+        .position(|argument| argument == "--parallel")
+        .unwrap();
+
+    assert_eq!(plan.process.args[parallel_index + 1], "2");
 }
 
 #[tokio::test]

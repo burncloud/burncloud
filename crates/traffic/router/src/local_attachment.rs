@@ -8,7 +8,9 @@ mod manager;
 pub use manager::LocalRouteManager;
 #[path = "local_attachment_state.rs"]
 mod state;
-pub(crate) use state::{configured_concurrency, LocalAttachmentState, LocalDispatchPermit};
+pub(crate) use state::{
+    configured_concurrency, LocalAdmissionRejection, LocalAttachmentState, LocalDispatchPermit,
+};
 
 /// 调用方已确认真实就绪的本机模型能力；不携带心跳或容量。
 ///
