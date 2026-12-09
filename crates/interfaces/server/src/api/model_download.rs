@@ -197,7 +197,7 @@ async fn create_download_task(
     {
         Ok(manager) => manager,
         Err(error) => {
-            tracing::error!(%error, "初始化模型下载管理器失败");
+            tracing::error!(error = ?error, "初始化模型下载管理器失败");
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "download_service_unavailable",
