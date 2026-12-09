@@ -197,7 +197,7 @@ async fn create_download_task(
     {
         Ok(manager) => manager,
         Err(error) => {
-            tracing::error!(%error, "初始化模型下载管理器失败");
+            tracing::error!(error = ?error, "初始化模型下载管理器失败");
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "download_service_unavailable",
@@ -291,6 +291,10 @@ async fn get_download_task(
     }
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "取消请求需在同一边界保留参数、管理器与任务状态的契约映射"
+)]
 async fn cancel_download_task(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
@@ -318,27 +322,40 @@ async fn cancel_download_task(
     };
 
     let registry = task_registry();
-    if let Err(error) = request_task_cancellation(registry, task_id).await {
-        return cancellation_error_response(error);
+    match request_task_cancellation(registry, task_id).await {
+        Ok(CancellationDecision::AlreadyCancelled) => {
+            tracing::debug!(task_id, "模型下载任务已取消，返回当前快照");
+            return cancelled_task_response(manager, registry, task_id).await;
+        }
+        Ok(CancellationDecision::Proceed) => {}
+        Err(error) => return cancellation_error_response(error),
     }
 
     match manager.cancel_task(task_id).await {
         Ok(snapshot) => {
             mark_task_cancelled(registry, task_id, &snapshot).await;
-            match task_snapshot(manager, registry, task_id).await {
-                Ok(Some(snapshot)) => task_response(StatusCode::OK, snapshot),
-                Ok(None) => error_response(
-                    StatusCode::NOT_FOUND,
-                    "download_task_not_found",
-                    "模型下载任务不存在",
-                ),
-                Err(error) => task_storage_error_response(error),
-            }
+            cancelled_task_response(manager, registry, task_id).await
         }
         Err(error) => {
             clear_task_cancellation(registry, task_id).await;
             cancellation_error_response(error)
         }
+    }
+}
+
+async fn cancelled_task_response(
+    manager: &DownloadManager,
+    registry: &TaskRegistry,
+    task_id: i64,
+) -> Response {
+    match task_snapshot(manager, registry, task_id).await {
+        Ok(Some(snapshot)) => task_response(StatusCode::OK, snapshot),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "download_task_not_found",
+            "模型下载任务不存在",
+        ),
+        Err(error) => task_storage_error_response(error),
     }
 }
 

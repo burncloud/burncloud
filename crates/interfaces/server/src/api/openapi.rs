@@ -798,8 +798,8 @@ fn generate_paths() -> serde_json::Value {
         "/api/node/models/download": {
             "post": {
                 "tags": ["Node"],
-                "summary": "Download and verify a selected model artifact",
-                "description": "Download the selected GGUF artifact on the Node host through the persistent download manager and verify its SHA-256 checksum. The operation waits for completion and is idempotent for the same artifact identity.",
+                "summary": "Create or reuse a model download task",
+                "description": "Validate the selected GGUF artifact identity, create or reuse a persistent download task, and return its current snapshot without waiting for completion. Repeated requests with the same artifact identity reuse the stable task ID.",
                 "operationId": "downloadNodeModel",
                 "security": [],
                 "requestBody": {
@@ -811,8 +811,8 @@ fn generate_paths() -> serde_json::Value {
                     }
                 },
                 "responses": {
-                    "200": {
-                        "description": "The artifact was downloaded or reused and verified",
+                    "202": {
+                        "description": "The task was accepted or reused; data contains its current snapshot",
                         "headers": {
                             "Cache-Control": {
                                 "description": "The response is not cacheable.",
@@ -826,15 +826,13 @@ fn generate_paths() -> serde_json::Value {
                         }
                     },
                     "400": {
-                        "description": "The download request or artifact address is invalid",
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                        "description": "The request body or artifact identity is invalid",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
                             }
-                        }
-                    },
-                    "422": {
-                        "description": "The downloaded file does not match the requested checksum",
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
@@ -842,7 +840,13 @@ fn generate_paths() -> serde_json::Value {
                         }
                     },
                     "500": {
-                        "description": "The downloaded file could not be read or verified",
+                        "description": "Task identity persistence or snapshot retrieval failed",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
@@ -850,7 +854,13 @@ fn generate_paths() -> serde_json::Value {
                         }
                     },
                     "502": {
-                        "description": "The upstream artifact download failed",
+                        "description": "The download task could not be submitted to the executor",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
@@ -858,7 +868,168 @@ fn generate_paths() -> serde_json::Value {
                         }
                     },
                     "503": {
-                        "description": "The download manager could not be initialized",
+                        "description": "The download manager or EDL service could not be initialized",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/node/models/download/{task_id}": {
+            "parameters": [
+                {
+                    "name": "task_id",
+                    "in": "path",
+                    "required": true,
+                    "description": "Stable decimal download task ID.",
+                    "schema": {"type": "string", "pattern": "^[0-9]+$"}
+                }
+            ],
+            "get": {
+                "tags": ["Node"],
+                "summary": "Get a model download task snapshot",
+                "description": "Return the current snapshot for a previously registered model download task.",
+                "operationId": "getNodeModelDownloadTask",
+                "security": [],
+                "responses": {
+                    "200": {
+                        "description": "The current task snapshot",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DownloadModelResponse"}
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "The task ID is not a valid decimal i64",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "The task does not exist or its snapshot cannot be found",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "The download manager or task storage could not be read",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "tags": ["Node"],
+                "summary": "Cancel a model download task",
+                "description": "Cancel a queued, downloading, or verifying task and return its cancelled snapshot. Repeating cancellation for an already cancelled task returns the current cancelled snapshot.",
+                "operationId": "cancelNodeModelDownloadTask",
+                "security": [],
+                "responses": {
+                    "200": {
+                        "description": "The cancelled or already cancelled task snapshot",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DownloadModelResponse"}
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "The task ID is not a valid decimal i64",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "The task does not exist",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "The task has succeeded, failed, or already has a cancellation in progress",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "The download manager, cancellation, or task storage failed",
+                        "headers": {
+                            "Cache-Control": {
+                                "description": "The response is not cacheable.",
+                                "schema": {"type": "string", "example": "no-store"}
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {"$ref": "#/components/schemas/ModelDownloadErrorResponse"}
@@ -1276,20 +1447,38 @@ fn generate_schemas() -> serde_json::Value {
             "required": ["success", "data"],
             "properties": {
                 "success": {"type": "boolean", "example": true},
-                "data": {"$ref": "#/components/schemas/DownloadModelData"}
+                "data": {"$ref": "#/components/schemas/DownloadTaskSnapshot"}
             }
         },
-        "DownloadModelData": {
+        "DownloadTaskState": {
+            "type": "string",
+            "description": "Lifecycle state of a model download task.",
+            "enum": ["queued", "downloading", "verifying", "succeeded", "failed", "cancelled"]
+        },
+        "DownloadTaskError": {
             "type": "object",
-            "required": ["status", "model", "source", "revision", "variant_id", "local_path", "actual_sha256"],
+            "required": ["code", "message"],
             "properties": {
-                "status": {"type": "string", "enum": ["verified"]},
+                "code": {"type": "string", "enum": ["checksum_mismatch", "download_failed", "download_storage_failed"]},
+                "message": {"type": "string"}
+            }
+        },
+        "DownloadTaskSnapshot": {
+            "type": "object",
+            "required": ["task_id", "status", "model", "source", "revision", "variant_id", "completed_bytes", "total_bytes", "download_speed", "error", "local_path", "actual_sha256"],
+            "properties": {
+                "task_id": {"type": "string", "pattern": "^[0-9]+$"},
+                "status": {"$ref": "#/components/schemas/DownloadTaskState"},
                 "model": {"type": "string"},
                 "source": {"type": "string", "enum": ["modelscope", "hf-mirror", "huggingface"]},
                 "revision": {"type": "string"},
                 "variant_id": {"type": "string"},
-                "local_path": {"type": "string", "description": "Path on the Node host; it is not a client-local path."},
-                "actual_sha256": {"type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$"}
+                "completed_bytes": {"type": "integer", "minimum": 0},
+                "total_bytes": {"type": "integer", "minimum": 0, "nullable": true},
+                "download_speed": {"type": "integer", "minimum": 0},
+                "error": {"$ref": "#/components/schemas/DownloadTaskError", "nullable": true},
+                "local_path": {"type": "string", "description": "Path on the Node host; it is not a client-local path.", "nullable": true},
+                "actual_sha256": {"type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$", "nullable": true}
             }
         },
         "ModelDownloadErrorResponse": {
@@ -1301,7 +1490,7 @@ fn generate_schemas() -> serde_json::Value {
                     "type": "object",
                     "required": ["code", "message"],
                     "properties": {
-                        "code": {"type": "string", "enum": ["invalid_download_request", "checksum_mismatch", "download_failed", "download_service_unavailable", "download_storage_failed"]},
+                        "code": {"type": "string", "enum": ["invalid_download_request", "download_storage_failed", "download_failed", "download_service_unavailable", "invalid_download_task_id", "download_task_not_found", "download_task_not_cancellable"]},
                         "message": {"type": "string"}
                     }
                 }

@@ -4,8 +4,11 @@
 )]
 
 use std::env;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
@@ -24,6 +27,13 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const EDL_TIMEOUT_SECS: u64 = 36_000;
 const EDL_USER_AGENT: &str = "ExquisiteDownload/0.1.0";
+const EDL_EXECUTABLE_NAME: &str = if cfg!(windows) { "edl.exe" } else { "edl" };
+const COMPILED_EDL_PATH: &str = env!("BURNCLOUD_EDL_PATH");
+
+struct EdlCandidateFailure {
+    path: PathBuf,
+    reason: String,
+}
 
 struct EdlProcessConfig {
     _directory: tempfile::TempDir,
@@ -99,23 +109,118 @@ impl EdlProcessConfig {
 }
 
 fn find_edl_executable() -> Result<PathBuf, DownloadError> {
-    let path = env::var_os("PATH").ok_or_else(|| executor_message("环境变量 PATH 未设置"))?;
-    let names: &[&str] = if cfg!(windows) {
-        &["edl.exe", "edl"]
-    } else {
-        &["edl"]
-    };
+    resolve_edl_executable()
+}
 
-    for directory in env::split_paths(&path) {
-        for name in names {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
+fn resolve_edl_executable() -> Result<PathBuf, DownloadError> {
+    resolve_edl_executable_with(
+        Path::new(COMPILED_EDL_PATH),
+        env::current_exe(),
+        env::var_os("PATH"),
+    )
+}
+
+fn resolve_edl_executable_with(
+    compiled_path: &Path,
+    current_executable: io::Result<PathBuf>,
+    path: Option<OsString>,
+) -> Result<PathBuf, DownloadError> {
+    let mut failures = Vec::new();
+
+    match validate_edl_candidate(compiled_path) {
+        Ok(()) => return Ok(compiled_path.to_path_buf()),
+        Err(reason) => failures.push(EdlCandidateFailure {
+            path: compiled_path.to_path_buf(),
+            reason,
+        }),
+    }
+
+    match current_executable {
+        Ok(executable) => match executable.parent() {
+            Some(directory) => {
+                let candidate = directory.join(EDL_EXECUTABLE_NAME);
+                match validate_edl_candidate(&candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(reason) => failures.push(EdlCandidateFailure {
+                        path: candidate,
+                        reason,
+                    }),
+                }
             }
+            None => failures.push(EdlCandidateFailure {
+                path: PathBuf::from("current_exe()"),
+                reason: "可执行文件路径没有父目录".to_owned(),
+            }),
+        },
+        Err(error) => failures.push(EdlCandidateFailure {
+            path: PathBuf::from("current_exe()"),
+            reason: format!("读取当前进程路径失败：{error}"),
+        }),
+    }
+
+    match path {
+        Some(path) => {
+            let mut has_directory = false;
+            for directory in env::split_paths(&path) {
+                has_directory = true;
+                let candidate = directory.join(EDL_EXECUTABLE_NAME);
+                match validate_edl_candidate(&candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(reason) => failures.push(EdlCandidateFailure {
+                        path: candidate,
+                        reason,
+                    }),
+                }
+            }
+            if !has_directory {
+                failures.push(EdlCandidateFailure {
+                    path: PathBuf::from("PATH"),
+                    reason: "环境变量 PATH 未包含可搜索目录".to_owned(),
+                });
+            }
+        }
+        None => failures.push(EdlCandidateFailure {
+            path: PathBuf::from("PATH"),
+            reason: "环境变量 PATH 未设置".to_owned(),
+        }),
+    }
+
+    let details = failures
+        .iter()
+        .map(|failure| format!("{}：{}", failure.path.display(), failure.reason))
+        .collect::<Vec<_>>()
+        .join("；");
+    Err(executor_message(format!(
+        "未能解析 EDL 可执行文件；已检查：{details}"
+    )))
+}
+
+fn validate_edl_candidate(path: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(path).map_err(|error| format!("读取候选文件失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("候选不是普通文件".to_owned());
+    }
+
+    let filename_matches = path.file_name().and_then(OsStr::to_str);
+    #[cfg(windows)]
+    let filename_matches =
+        filename_matches.is_some_and(|filename| filename.eq_ignore_ascii_case(EDL_EXECUTABLE_NAME));
+    #[cfg(not(windows))]
+    let filename_matches = filename_matches == Some(EDL_EXECUTABLE_NAME);
+    if !filename_matches {
+        return Err(format!("当前平台 EDL 文件名必须为 {EDL_EXECUTABLE_NAME}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err("Unix EDL 文件没有执行权限".to_owned());
         }
     }
 
-    Err(executor_message("PATH 中未找到 edl 可执行文件"))
+    Ok(())
 }
 
 fn write_edl_config(path: &std::path::Path, content: &str) -> Result<(), DownloadError> {
@@ -325,6 +430,10 @@ fn terminate_child_process(child: &mut Child) {
 #[cfg(test)]
 #[path = "../tests/support/executor_runtime.rs"]
 mod executor_runtime_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/executor_paths.rs"]
+mod executor_path_tests;
 
 pub(super) struct EdlRpcClient {
     client: StdMutex<Option<reqwest::Client>>,
