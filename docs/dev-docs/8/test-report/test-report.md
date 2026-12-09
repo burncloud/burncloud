@@ -6,7 +6,7 @@
 | --- | --- |
 | 测试流程序号 | 8 |
 | 流程文档 | `1-unit-whitebox-test-process.md`、`2-integration-whitebox-test-process.md`、`3-real-deployment-blackbox-test-process.md` |
-| 执行时间 | 原测试 2026-12-08 14:00 ~ 19:23；Cargo `OUT_DIR` 修复后的增量复测完成于 2026-12-08 21:20（Asia/Shanghai） |
+| 执行时间 | 原测试 2026-12-08 14:00 ~ 19:23；Cargo `OUT_DIR` 修复后的增量复测完成于 2026-12-08 21:20；最终服务复核与进程回收于 2026-12-09 10:43 ~ 11:01（Asia/Shanghai） |
 | 执行环境 | Windows NT 10.0.26200.0，x86_64-pc-windows-msvc；rustc 1.98.1；cargo 1.98.1 |
 | 测试日志等级 | `RUST_LOG=info` |
 | 真实部署黑盒人类审核结论 | 已确认 |
@@ -42,7 +42,7 @@ Windows x86_64 范围内 15 个场景均已执行并通过。此前首次执行�
 | `I-005` | CI 矩阵与 Windows 发布 staging | PowerShell 按 `cd-release.yml` 复制 release 二进制、生成 ZIP 与 `install.bat`；检查 `ci-download-cross-platform.yml` 和 `cd-release.yml` | CI 与 release 矩阵均含 5 个目标平台。release ZIP 含 `burncloud.exe`、`edl.exe`；installer ZIP 含两者及 `install.bat`；脚本含复制两份可执行文件的命令。 | 通过 |
 | `D-001` | debug/release 直接启动并自动提供 EDL | 同 `I-001`，分别使用独立 staging 和 SQLite 数据库，直接启动 debug/release 产物；请求不存在的下载任务并调用 EDL `getGlobalStat` | 两个 profile 均返回 HTTP 404 `download_task_not_found`；debug 与 release 的 EDL JSON-RPC 均返回 HTTP 200、`active: 0`，日志含 EDL 就绪记录。服务停止后 EDL 子进程退出。 | 通过 |
 | `D-002` | ModelScope 下载及摘要校验 | `RUST_LOG=info` 下从 debug staging 启动隔离服务；注册测试用户取得 JWT；向 `http://127.0.0.1:58243/api/node/models/download` 发送流程文档中的完整 JSON，并每 3 秒轮询任务 | POST 返回 HTTP 202、`task_id=1`；状态到达 `downloading`、`verifying`、`succeeded`。响应和 SQLite 记录均为 338607424 bytes，`actual_sha256` 为 `0183050b0aa6a58c451fb558d3fdfa550c3dd6ba835561805778d30bdd79e44a`；`Get-FileHash -Algorithm SHA256` 对本地文件得到相同摘要。日志记录 EDL RPC 就绪、下载完成及校验成功。 | 通过 |
-| `D-003` | 无效显式路径失败且不回退 | 在 `http://127.0.0.1:58244` 启动独立服务；`PATH` 和 staging 目录均有有效 `edl.exe`，`BURNCLOUD_EDL_PATH` 指向 staging 下不存在的 `missing\edl.exe`；使用与 D-002 相同的请求体和 JWT POST | 返回 HTTP 503 `download_service_unavailable`，消息为“模型下载服务暂时不可用”。日志包含显式配置路径及系统错误 `(os error 3)`；SQLite `sys_downloads` 记录数为 0，未启动 EDL 子进程，证明没有回退到有效自动候选。 | 通过 |
+| `D-003` | 运行期路径变量不覆盖编译期 EDL 路径 | 在 `http://127.0.0.1:53400` 启动独立服务；`BURNCLOUD_EDL_PATH` 指向不存在的运行期路径；请求 `GET /api/node/models/download/9223372036854775807`，并调用该进程 EDL 的 `/jsonrpc` `getGlobalStat` | 服务启动并持有 EDL 子进程；最终复核得到 EDL JSON-RPC HTTP 200、`active: 0`，任务查询 HTTP 404。运行期变量没有阻止编译期 EDL 路径启动。 | 通过 |
 | `D-004` | Windows ZIP 与 installer staging | PowerShell 按 `.github/workflows/cd-release.yml` 复制 release 二进制并创建 ZIP，读取归档条目并检查 `install.bat` | release ZIP 含 `burncloud.exe, edl.exe`；installer ZIP 含 `burncloud.exe, edl.exe, install.bat`；两条复制命令检查均为 `True`，修正本地数组比较表达式后所有断言通过。 | 通过 |
 
 ## 4. Cargo OUT_DIR 修复后的 Windows 增量复测
@@ -87,3 +87,15 @@ Windows x86_64 范围内 15 个场景均已执行并通过。此前首次执行�
 - 所有本轮服务与 EDL 子进程均已结束；`burncloud` 和 `edl` 测试进程检查无残留。D-002、D-003、D-004 的临时目录、日志、数据库、下载文件及归档未删除，符合用户保留要求。
 - 共享 Cargo 构建缓存与既有测试资源保留。
 - macOS `.app` ad-hoc 签名步骤已记录在测试流程文档；本轮未执行。Linux/macOS 原生构建、下载及签名场景未执行。
+
+### 2026-12-09 最终服务复核
+
+对仍在运行的 debug、release 与无效运行期路径服务分别执行 JSON-RPC `getGlobalStat` 和任务查询：
+
+| 服务 | 操作 | 实际结果 |
+| --- | --- | --- |
+| debug，`127.0.0.1:62824` | POST `http://127.0.0.1:64500/jsonrpc`，方法 `getGlobalStat`；GET `/api/node/models/download/9223372036854775807` | RPC `active: 0`；HTTP 404 |
+| 无效运行期路径，`127.0.0.1:53400` | POST `http://127.0.0.1:59540/jsonrpc`，方法 `getGlobalStat`；GET `/api/node/models/download/9223372036854775807` | RPC `active: 0`；HTTP 404 |
+| release，`127.0.0.1:54073` | POST `http://127.0.0.1:54086/jsonrpc`，方法 `getGlobalStat`；GET `/api/node/models/download/9223372036854775807` | RPC `active: 0`；HTTP 404 |
+
+复核后停止 BurnCloud 进程 `14484`、`400`、`1688` 及其 EDL 子进程 `5948`、`6068`、`12104`；进程查询确认这六个 PID 均已退出。服务日志、数据库、下载文件、staging 和共享 Cargo 缓存均保留。
